@@ -583,18 +583,21 @@ def _seed_lag_buffer(grid_y, fallback, last_ts, n_values: int):
         values = [float(v) for v in np.asarray(fallback)[-n_values:]]
         return values, [False] * len(values)
 
-    tail = grid_y.loc[:last_ts].iloc[-n_values:]
-    if tail.notna().any():
-        filled, imputed = causal_impute(tail)
-    else:
-        # v2.63.0: an unmeasured tail longer than the buffer (a counter
-        # stuck for days, the forecast anchored at the grid end) has no
-        # observation inside it, and causal_impute would hand the model
-        # 0.0 for every lag. Impute from the whole prior grid instead —
-        # still strictly prior, still flagged. Unreachable before
-        # v2.63.0: the anchor was always a measured row.
-        filled, imputed = causal_impute(grid_y.loc[:last_ts])
-        filled, imputed = filled.iloc[-n_values:], imputed.iloc[-n_values:]
+    prior = grid_y.loc[:last_ts]
+    tail = prior.iloc[-n_values:]
+    if not tail.isna().any():
+        # A measured buffer is returned as read, so a gap-free grid (and
+        # one whose gaps all lie before the buffer) is bit-identical.
+        return [float(v) for v in tail.to_numpy()], [False] * len(tail)
+    # v2.63.0: imputed over the whole prior grid, not the buffer alone,
+    # which filled a 49-96-bin unmeasured tail from the few readings left
+    # in it (one stretch of the day, two days back) and a buffer opening
+    # in a gap from a later reading. The whole-grid causal median is what
+    # training imputed each lag column with (y_lag_k at row t is the
+    # median of y before t-k) and what the neural window frame reads,
+    # whatever share of the buffer a gap covers.
+    filled, imputed = causal_impute(prior)
+    filled, imputed = filled.iloc[-n_values:], imputed.iloc[-n_values:]
     return (
         [float(v) for v in filled.to_numpy()],
         [bool(v) for v in imputed.to_numpy()],
@@ -617,9 +620,11 @@ def _forecast_anchor(combined, grid_index, window_frame):
     forecast that started hours or days in the past and did not move. The
     tail is missing labels, not missing time: the lag buffer
     (``_seed_lag_buffer``) and the neural window are built across it,
-    imputed and flagged as for an outage inside the history, and the held
+    imputed as for an outage inside the history (flagged through
+    ``y_missing`` only when the model was fitted with it), and the held
     values come from the window frame's row at the grid end (imputed
-    complete grid, same columns as ``combined``).
+    complete grid, same columns as ``combined``; its covariate indicators
+    on the tail from ``_flag_imputed_tail_covariates``).
 
     ``grid_index`` / ``window_frame`` are None on the cached-frame
     fallback, which keeps its last supervised row. A grid that ends at a
@@ -633,6 +638,56 @@ def _forecast_anchor(combined, grid_index, window_frame):
     if end <= last_ts or len(window_frame) == 0 or window_frame.index[-1] != end:
         return last_ts, combined
     return end, window_frame
+
+
+def _flag_imputed_tail_covariates(window_frame, last_supervised, grid, indicators):
+    """The window frame, its pinned covariate indicators raised on the rows
+    after the last supervised row wherever the covariate was missing there.
+
+    ``grid`` is the fresh grid before imputation (``_fetch_and_preprocess``'s
+    frame) and ``indicators`` maps each pinned indicator to its covariate
+    (``_pinned_indicator_map``).
+
+    v2.63.0: resolve_missingness gives an indicator a window-frame column
+    from its covariate's mask only when the covariate was imputed on a
+    supervised row; any other pinned indicator is zero on every row. Once
+    the forecast is anchored past the last supervised row
+    (``_forecast_anchor``), the held covariate values and the neural
+    window's tail are read from rows that are not supervised, so a
+    covariate imputed only there (it stopped with the target's labels,
+    and the gap the model was fitted with has slid into the warm-up) was
+    held imputed and flagged measured. On those rows the indicator is now
+    1 where the covariate was missing, or where the window frame already
+    said 1. Inference only: training windows are built from the frame
+    resolve_missingness returned, never from this one, and rows up to the
+    last supervised row are left alone. Returns ``window_frame`` itself
+    when nothing changes (a grid ending at a labelled row, or a tail whose
+    covariates were all measured), so those forecasts are bit-identical.
+    """
+    if (window_frame is None or grid is None or not indicators
+            or len(window_frame) == 0):
+        return window_frame
+    tail = np.asarray(window_frame.index > last_supervised)
+    if not tail.any():
+        return window_frame
+    tail_index = window_frame.index[tail]
+    out = None
+    for name, base in indicators.items():
+        # A pinned name that is a data column of its own keeps its values,
+        # as resolve_missingness leaves it.
+        if (name not in window_frame.columns or name in grid.columns
+                or base not in grid.columns):
+            continue
+        was_missing = grid[base].reindex(tail_index).isna().to_numpy()
+        flags = window_frame[name].to_numpy(dtype=np.float32, copy=True)
+        raise_ = was_missing & (flags[tail] < 1.0)
+        if not raise_.any():
+            continue
+        flags[np.flatnonzero(tail)[raise_]] = 1.0
+        if out is None:
+            out = window_frame.copy()
+        out[name] = flags
+    return window_frame if out is None else out
 
 
 def _computed_source_columns(exp_cfg) -> frozenset:
@@ -6573,9 +6628,19 @@ class MLForecastLabApp:
         # 5. Generate full forecast curve at regular intervals
         n_lags = 12
         # v2.63.0: at the end of the grid, not the last supervised row,
-        # when the newest labels are unmeasured (_forecast_anchor).
+        # when the newest labels are unmeasured (_forecast_anchor). The
+        # tail's covariate indicators as in _compute_cached_forecast (a
+        # no-op here: nothing is pinned, so each emitted indicator's column
+        # is already its covariate's own mask), on a copy: the training
+        # windows above read the report's frame.
+        _win_inf_prod = _flag_imputed_tail_covariates(
+            missing_report["window_frame"], combined.index[-1], df,
+            _pinned_indicator_map(
+                missing_report.get("indicator_cols") or [], feature_cols,
+            ),
+        )
         last_ts, _anchor_frame = _forecast_anchor(
-            combined, df.index, missing_report["window_frame"],
+            combined, df.index, _win_inf_prod,
         )
         lag_values = y[-n_lags:]
         future_periods = getattr(exp_cfg, 'future_periods', 48)
@@ -6676,7 +6741,7 @@ class MLForecastLabApp:
             # even when the target has a recent outage (imputed there,
             # and flagged via the y_missing channel). v2.63.0: up to the
             # grid end when the newest labels are unmeasured.
-            _frame_tail_prod = missing_report["window_frame"].loc[:last_ts]
+            _frame_tail_prod = _win_inf_prod.loc[:last_ts]
             last_window, _ = build_inference_window(
                 _frame_tail_prod,
                 'target', window_size=past_window_size_prod,
@@ -9483,13 +9548,37 @@ class MLForecastLabApp:
                 label="forecast",
                 empty_fill={c: _fill[c] for c in _reinstated if c in _fill} or None,
             )
+            if combined.empty:
+                # v2.63.0: every measured label of the fresh window lies in
+                # its warm-up (a subtracted sensor gone for most of it under
+                # on_missing: drop). Nothing to anchor on: the cached frame
+                # below, as for a failed fetch.
+                raise ValueError(
+                    f"no supervised rows in the fresh window "
+                    f"({_fresh_missing_report['grid_rows']} grid rows, "
+                    f"{_fresh_missing_report['warmup_rows']} of them warm-up "
+                    f"or before the first measured label)"
+                )
+            # v2.63.0: pinned covariate indicators on the rows past the last
+            # supervised one, which the anchor reads when it moves there.
+            _fresh_window_frame = _flag_imputed_tail_covariates(
+                _fresh_missing_report["window_frame"], combined.index[-1],
+                df_fresh,
+                _pinned_indicator_map(required_indicators, feature_cols),
+            )
             _grid_y = df_fresh["y"]
-            _fresh_window_frame = _fresh_missing_report["window_frame"]
             used_fresh_frame = True
             logger.debug(f"  Fresh data: {len(combined)} samples, last={combined.index[-1]}")
         except Exception as e:
             logger.warning(f"  Fresh data fetch failed, using cached data: {e}")
             fetch_error = f"{type(e).__name__}: {e}"
+            # v2.63.0: nothing the fresh path set reaches the fallback, which
+            # anchors on the cached frame's last row (_forecast_anchor).
+            _grid_y = None
+            _fresh_window_frame = None
+            used_fresh_frame = False
+            _reinstated = []
+            diag.pop("reinstated_covariates", None)
             # The cached frame went through the training-time transforms.
             cov_transforms = dict(cache.get("covariate_transforms") or {})
             combined = cache.get("combined")
