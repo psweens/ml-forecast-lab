@@ -225,7 +225,13 @@ Example:
 
 - **Gap-free experiments are bit-identical across releases**: same feature matrix, row count,
   and sliding windows. Anything data-dependent (indicator columns, window drops) must be a
-  no-op when the data has no gaps.
+  no-op when the data has no gaps. (Gap-free here means a sensor recorded once per interval;
+  v2.64.0 changed the labels of sensors recorded on change, by design.)
+- A non-cumulative target's label is the **time average of the state the sensor held**
+  (`preprocessing.held_state_mean`), and the grid forecasts are scored against
+  (`db._materialise_held_state_grid`) is built by the same rule with the same
+  `gap_max_minutes`. Change one and the other must follow, or accuracy figures and bands are
+  measured against a different quantity from the one the model was trained on.
 - Labels are never imputed anywhere — training, scoring, conformal calibration, or window
   targets (windows whose horizon labels are unmeasured are dropped, not filled).
 - The inference-time indicator set is **pinned from the model cache** (`missing_indicators`),

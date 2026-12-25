@@ -155,6 +155,8 @@ class TestAppSetsTheZone:
         from ml_forecast_lab import main as M
         src = Path(M.__file__).read_text(encoding="utf-8")
         assert 'set_calendar_timezone(getattr(self.config, "timezone", None))' in src
-        assert M.CACHE_SCHEMA_VERSION == 4
+        # 4 is the version this change moved the schema to; later
+        # releases have moved it on.
+        assert M.CACHE_SCHEMA_VERSION >= 4
         # No path computes calendar features off the raw index any more.
         assert "ts.hour" not in src and "idx.hour" not in src

@@ -80,12 +80,20 @@ class TestLightGBM:
         assert m.predict(X[:k]).mean() == pytest.approx(y[:k].mean(), rel=1e-3)
 
     def test_other_objectives_are_not_scaled(self):
+        """v2.64.0: they are fitted on the standardised target instead, so
+        the prediction is the booster's output brought back to the target's
+        unit, with no level correction on top."""
         X, y, cols = _xy()
         for loss in ("huber", "mse"):
             m = LightGBMModel(loss_fn=loss)
             m.fit(X, y, feature_names=cols)
-            assert "level_scale" not in m.training_metadata
-            np.testing.assert_allclose(m.predict(X[:50]), m.model.predict(X[:50]), rtol=1e-6)
+            meta = m.training_metadata
+            assert "level_scale" not in meta
+            np.testing.assert_allclose(
+                m.predict(X[:50]),
+                m.model.predict(X[:50]) * meta["target_scale"] + meta["target_center"],
+                rtol=1e-5,
+            )
 
     def test_scale_survives_save_and_load(self, tmp_path):
         X, y, cols = _xy()

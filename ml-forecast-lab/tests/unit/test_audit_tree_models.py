@@ -1,20 +1,19 @@
 """Tree backends: independence from the sensor's unit, and honest scoring.
 
-Written against v2.59.0. Each strict xfail below states a property the app
-does not yet hold; it starts failing the suite as soon as the property does
-hold, and the marker is then removed.
+Written against v2.59.0; each item describes the defect as it was found.
 
-1. **The default loss works at one scale only.** ``loss_fn: huber`` is mapped
-   to each library's native Huber objective with its threshold left at about
-   one target unit, and the target is not standardised first. Around 1 (kW)
-   the objective is close to squared error; for a sensor in watts or degrees
-   every residual is far past the threshold, so LightGBM publishes a nearly
-   flat line, CatBoost stops far below the level and XGBoost's starting value
-   overshoots by orders of magnitude and never moves.
-2. **Two regularisers are absolute.** LightGBM's early-stopping margin
-   (0.001) and the L1 penalty (0.5, XGBoost too) are in target units, so a
-   sensor with small readings (water in m³ per half hour) is published as a
-   constant.
+1. **The default loss works at one scale only** (fixed in v2.64.0).
+   ``loss_fn: huber`` was mapped to each library's native Huber objective
+   with its threshold left at about one target unit, and the target was not
+   standardised first. Around 1 (kW) the objective is close to squared
+   error; for a sensor in watts or degrees every residual was far past the
+   threshold, so LightGBM published a nearly flat line, CatBoost stopped far
+   below the level and XGBoost's starting value overshot by orders of
+   magnitude and never moved.
+2. **Two regularisers are absolute** (fixed in v2.64.0). LightGBM's
+   early-stopping margin (0.001) and the L1 penalty (0.5, XGBoost too) were
+   in target units, so a sensor with small readings (water in m³ per half
+   hour) was published as a constant.
 3. **Cross-validation forgets the history before each fold** (fixed in
    v2.62.0). The daily lags and rolling statistics of a test fold were
    recomputed from the fold's own rows, and what could not be computed there
@@ -262,11 +261,6 @@ def _unit_gap(tmp_path, backend, series, factor, **exp_kw) -> float:
 
 
 class TestDefaultLossAtAnyScale:
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "The default loss treats an error of about one target unit as an "
-        "outlier, so a tree model's forecast of the same load is flat, far "
-        "too low or far too high in W but not in kW."
-    ))
     @pytest.mark.parametrize("backend", ["lightgbm", "xgboost", "catboost"])
     def test_forecast_is_the_same_in_watts_and_kilowatts(self, tmp_path, backend):
         gap = _unit_gap(tmp_path, backend, _household_load_kw(), 1000.0)
@@ -282,17 +276,7 @@ class TestDefaultLossAtAnyScale:
         )
         assert gap < UNIT_TOLERANCE
 
-    @pytest.mark.parametrize("backend", [
-        # Two degrees either side of the mean is within what LightGBM's
-        # capped steps can cover, and it starts from the training mean.
-        "lightgbm",
-        *(pytest.param(b, marks=pytest.mark.xfail(
-            strict=True, raises=AssertionError, reason=(
-                "The default loss makes this backend publish a room "
-                "temperature the sensor has never been near."
-            ),
-        )) for b in ("xgboost", "catboost")),
-    ])
+    @pytest.mark.parametrize("backend", ["lightgbm", "xgboost", "catboost"])
     def test_room_temperature_forecast_stays_near_the_readings(self, tmp_path, backend):
         """A sensor that moves between about 17 and 23 °C, on defaults."""
         temp = _room_temperature_c()
@@ -310,11 +294,6 @@ class TestRegularisationAtAnyScale:
     """About 2 litres, 0.002 m³, of water per half hour. Squared error is
     configured, so only the regularisers can depend on the unit."""
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "The L1 penalty, and LightGBM's early-stopping margin, are fixed in "
-        "target units, so a sensor with small readings is forecast as a "
-        "constant."
-    ))
     @pytest.mark.parametrize("backend", ["lightgbm", "xgboost"])
     def test_forecast_is_the_same_in_litres_and_cubic_metres(self, tmp_path, backend):
         gap = _unit_gap(

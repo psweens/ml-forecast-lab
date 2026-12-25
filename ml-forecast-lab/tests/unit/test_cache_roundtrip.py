@@ -303,11 +303,20 @@ class TestXGBoost:
         _restart(app, exp.name)
         _assert_identical(published[0], published[1])
 
-    def test_cache_written_before_the_fix_still_restores(self, tmp_db, cache_root):
+    def test_cache_written_before_the_fix_still_restores(
+        self, tmp_db, cache_root, monkeypatch,
+    ):
         """A cache persisted by v2.52.2 or earlier holds a bare booster:
         the sidecar was stranded at ``model.bin.tmp.metadata.json``. The
         booster is intact, so restore must serve it, not a model whose
         predict raises."""
+        # v2.64.0: a booster of that age was fitted on the target itself,
+        # and without metadata it is served as predicted. The model that
+        # stands in for it here is fitted the same way.
+        monkeypatch.setattr(
+            "ml_forecast_lab.models.xgboost_backend.tree_target_standardisation",
+            lambda y, loss: (0.0, 1.0),
+        )
         exp = _exp("xgboost")
         app, published = _make_app(tmp_db, exp)
         _run(app._retrain_and_cache(exp))

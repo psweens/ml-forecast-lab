@@ -147,14 +147,22 @@ class TestIncrementActuals:
         since = (grid[-1] + timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
         assert increment_actuals(db, table, since=since).empty
 
-    def test_raw_grid_is_unchanged(self, counter_db):
+    def test_raw_grid_is_the_time_average_of_the_readings(self, counter_db):
+        """v2.64.0: outside increment mode a bin is the time average of the
+        state the sensor held, each reading holding until the next, with
+        the default limit on a silence (``gap_max_minutes``, 90)."""
+        from ml_forecast_lab.preprocessing import held_state_mean
         db, table, readings, _grid, _inc = counter_db
         cur = db.conn.cursor()
         assert db._materialise_actuals_grid(cur, table, INTERVAL * 60)
         rows = cur.execute(
             "SELECT grid_dt, value FROM _mlfl_actuals_grid_tmp ORDER BY grid_dt"
         ).fetchall()
-        expected = readings.set_index("ds")["value"].resample(f"{INTERVAL}min").mean().dropna()
+        expected = held_state_mean(
+            readings.set_index("ds")["value"], f"{INTERVAL}min",
+            max_empty_bins=90 // INTERVAL, origin="epoch",
+        ).dropna()
+        assert len(expected) > 0
         assert [g for g, _ in rows] == [t.strftime("%Y-%m-%d %H:%M:%S") for t in expected.index]
         np.testing.assert_allclose([v for _, v in rows], expected.values, atol=1e-9)
 

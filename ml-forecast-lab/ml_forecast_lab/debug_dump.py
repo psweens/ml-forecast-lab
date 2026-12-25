@@ -16,7 +16,7 @@ Files in each timestamp directory:
                            (omitted for tree-only experiments)
     forecast.parquet       the immediate post-retrain forecast: datetime,
                            y_pred_raw (model output), y_pred_physical (after
-                           log_transform inverse if active)
+                           log_transform inverse and level factor if active)
 
 Rotation keeps the most recent ``KEEP_LAST_N`` bundles per experiment;
 older timestamp directories are deleted at the start of each new dump so
@@ -197,6 +197,7 @@ class DebugDumper:
         ds_future: pd.DatetimeIndex,
         model_version: Optional[str] = None,
         log_transform_applied: bool = False,
+        log_level_factor: float = 1.0,
     ) -> Optional[Path]:
         """Append a forecast.parquet to the most recent training dump for
         this experiment (paired with dump_training via _pending_dirs).
@@ -226,6 +227,9 @@ class DebugDumper:
                     meta["forecast"] = {
                         "model_version": model_version,
                         "log_transform_applied": log_transform_applied,
+                        # v2.64.0: y_pred_physical is expm1(y_pred_raw)
+                        # times this under log_transform.
+                        "log_level_factor": float(log_level_factor),
                         "n_points": int(n),
                         "range_physical": [
                             float(np.min(y_pred_physical)),

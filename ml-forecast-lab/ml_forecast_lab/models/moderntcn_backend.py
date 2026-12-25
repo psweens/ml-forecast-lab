@@ -405,6 +405,9 @@ class ModernTCNModel(ForecastModel):
             target_channel=self.target_channel,
             past_window_size=self._past_window_size,
         )
+        # v2.64.0: no window divides a channel by less than its spread
+        # over these windows.
+        self._fit_instance_norm_floor(self._model, X_tr, self._past_window_size)
         optimiser = self._build_optimiser(
             self._model.parameters(), self.optimiser, self.learning_rate,
         )

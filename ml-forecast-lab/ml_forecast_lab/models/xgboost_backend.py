@@ -14,7 +14,10 @@ from typing import Any, Dict, Optional
 import numpy as np
 
 from .base import ForecastModel, resolve_tree_loss_for_target
-from .base import log_link_level_scale
+from .base import (
+    log_link_level_scale, tree_prediction_in_target_units,
+    tree_target_standardisation,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -204,6 +207,8 @@ class XGBoostModel(ForecastModel):
                             break
                         break
                     if val_loss is not None:
+                        # Reported in the target's unit.
+                        val_loss = val_loss * y_scale
                         # v2.40.12: min_delta margin.
                         if val_loss < best_val_loss * (1.0 - min_delta):
                             best_val_loss = val_loss
@@ -265,14 +270,28 @@ class XGBoostModel(ForecastModel):
         )
         if objective == "reg:tweedie":
             regressor_kwargs["tweedie_variance_power"] = float(self.tweedie_variance_power)
+        elif objective == "reg:pseudohubererror":
+            # v2.64.0: boosting starts at the training mean, which is 0 on
+            # the standardised target. The library's own start for this
+            # objective is 0.5 whatever the target, and the bounded
+            # pseudo-Huber gradient could not cover the distance from
+            # there to a level of hundreds or thousands.
+            regressor_kwargs["base_score"] = 0.0
         self.model = xgb.XGBRegressor(**regressor_kwargs)
+
+        # v2.64.0: fitted in standard deviations of the training target, so
+        # the pseudo-Huber slope and reg_alpha do not depend on the
+        # sensor's unit. See tree_target_standardisation.
+        y_centre, y_scale = tree_target_standardisation(y_train_split, _loss)
 
         # Train with early stopping
         self.model.fit(
             X_train_split,
-            y_train_split,
+            (np.asarray(y_train_split, dtype=float) - y_centre) / y_scale,
             sample_weight=w_train,
-            eval_set=[(X_val, y_val)],
+            eval_set=[(
+                X_val, (np.asarray(y_val, dtype=float) - y_centre) / y_scale,
+            )],
             verbose=False,
         )
 
@@ -304,6 +323,8 @@ class XGBoostModel(ForecastModel):
             "best_iteration": best_iteration,
             "feature_importances": feature_importances,
             "num_features": len(self.feature_names_),
+            "target_center": y_centre,
+            "target_scale": y_scale,
         }
         if objective == "reg:tweedie":
             # v2.58.0: see log_link_level_scale.
@@ -356,11 +377,9 @@ class XGBoostModel(ForecastModel):
                 f"but got {X.shape[1]}"
             )
 
-        predictions = self.model.predict(X)
-        scale = float(self.training_metadata.get("level_scale", 1.0))
-        if scale != 1.0:
-            predictions = predictions * scale
-        return np.array(predictions, dtype=np.float32)
+        return tree_prediction_in_target_units(
+            self.model.predict(X), self.training_metadata,
+        )
 
 
     def get_params(self) -> Dict[str, Any]:
@@ -453,6 +472,15 @@ class XGBoostModel(ForecastModel):
                         "feature_importances", {}
                     ),
                     "num_features": self.training_metadata.get("num_features"),
+                    # v2.64.0: what predict() needs to return the target's
+                    # unit. level_scale (v2.58.0) was not saved here, so a
+                    # Tweedie model forecast lower after a restart than
+                    # before it.
+                    **{
+                        k: float(self.training_metadata[k])
+                        for k in ("target_center", "target_scale", "level_scale")
+                        if k in self.training_metadata
+                    },
                 },
                 "hyperparameters": self.get_params(),
             }

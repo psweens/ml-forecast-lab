@@ -432,6 +432,11 @@ class RecordingHistoryDB:
     def store_covariate_forecast(self, source, issued_at, targets, values) -> int:
         return 0
 
+    def set_actuals_gap_limit(self, actuals_table, gap_max_minutes) -> None:
+        # v2.64.0: a setting of the live database's accuracy grid. It is no
+        # input of the pipeline, so there is nothing to record.
+        return None
+
     def __getattr__(self, name):
         if name.startswith("__"):
             raise AttributeError(name)
@@ -556,6 +561,9 @@ class ReplayHistoryDB:
 
     def store_covariate_forecast(self, source, issued_at, targets, values) -> int:
         return 0
+
+    def set_actuals_gap_limit(self, actuals_table, gap_max_minutes) -> None:
+        return None
 
     def __getattr__(self, name):
         if name.startswith("__"):

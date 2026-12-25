@@ -202,6 +202,10 @@ class HistoryDB:
         except sqlite3.Error as e:
             logger.warning(f"Could not enable WAL mode: {e}")
         self._lock = threading.RLock()
+        # v2.64.0: longest silence taken as a sensor's value holding, per
+        # actuals table, as the experiment's gap_max_minutes sets it for
+        # the training label (see ``set_actuals_gap_limit``).
+        self._actuals_gap_minutes: dict = {}
         self._ensure_schema_versions_table()
         logger.info(f"HistoryDB initialised at {self.path}")
 
@@ -256,6 +260,18 @@ class HistoryDB:
         if not re.fullmatch(r'[a-zA-Z_][a-zA-Z0-9_]{0,127}', safe):
             raise ValueError(f"Invalid table name after sanitisation: {safe!r}")
         return safe
+
+    def set_actuals_gap_limit(self, actuals_table: str, gap_max_minutes) -> None:
+        """Record the ``gap_max_minutes`` a sensor's labels are built with,
+        so the analytics grid its forecasts are scored against applies the
+        same limit (v2.64.0). Held in memory and set again by every history
+        fetch; until the first one the default applies."""
+        try:
+            minutes = int(gap_max_minutes)
+        except (TypeError, ValueError):
+            return
+        if actuals_table and minutes > 0:
+            self._actuals_gap_minutes[actuals_table] = minutes
 
     def net_actuals_table(self, experiment: str) -> str:
         """Table holding ``experiment``'s target after ``load_subtract``.
@@ -787,22 +803,28 @@ class HistoryDB:
                 if complete_only:
                     self._drop_bin_in_progress(cursor, "_mlfl_actuals_vals_tmp")
                 return True
-            since_sql = "WHERE SUBSTR(ds, 1, 19) >= ?" if since_str else ""
-            since_params = (since_str,) if since_str else ()
-            cursor.execute(
-                f"""
-                CREATE TEMP TABLE _mlfl_actuals_grid_tmp AS
-                SELECT
-                    strftime('%Y-%m-%d %H:%M:%S',
-                        (CAST(strftime('%s', SUBSTR(ds, 1, 19)) AS INTEGER) / ?) * ?,
-                        'unixepoch') AS grid_dt,
-                    AVG(value) AS value
-                FROM {actuals_table}
-                {since_sql}
-                GROUP BY grid_dt
-                """,
-                (interval_sec, interval_sec, *since_params),
-            )
+            if actuals_table.startswith(NET_ACTUALS_PREFIX):
+                # One row per interval already: the row is the value.
+                since_sql = "WHERE SUBSTR(ds, 1, 19) >= ?" if since_str else ""
+                since_params = (since_str,) if since_str else ()
+                cursor.execute(
+                    f"""
+                    CREATE TEMP TABLE _mlfl_actuals_grid_tmp AS
+                    SELECT
+                        strftime('%Y-%m-%d %H:%M:%S',
+                            (CAST(strftime('%s', SUBSTR(ds, 1, 19)) AS INTEGER) / ?) * ?,
+                            'unixepoch') AS grid_dt,
+                        AVG(value) AS value
+                    FROM {actuals_table}
+                    {since_sql}
+                    GROUP BY grid_dt
+                    """,
+                    (interval_sec, interval_sec, *since_params),
+                )
+            else:
+                self._materialise_held_state_grid(
+                    cursor, actuals_table, interval_sec, since_str,
+                )
             cursor.execute(
                 "CREATE INDEX _mlfl_actuals_grid_tmp_idx "
                 "ON _mlfl_actuals_grid_tmp(grid_dt)"
@@ -813,6 +835,74 @@ class HistoryDB:
         except sqlite3.Error as e:
             logger.warning(f"Failed to build temp actuals grid: {e}")
             return False
+
+    # ``gap_max_minutes`` default, for a table no fetch has set a limit for.
+    _DEFAULT_ACTUALS_GAP_MINUTES = 90
+
+    def _materialise_held_state_grid(
+        self, cursor, actuals_table: str, interval_sec: int,
+        since_str: Optional[str],
+    ) -> None:
+        """Build ``_mlfl_actuals_grid_tmp(grid_dt, value)`` from recorded
+        states, under the training label's rule (v2.64.0).
+
+        Each bin is the time average of the state the sensor held
+        (``preprocessing.held_state_mean``): a record holds until the
+        next, a NULL record is the sensor without a value, and a silence
+        that leaves more than ``gap_max_minutes`` of whole bins empty is
+        not taken as the value holding. A bin has a row when the state is
+        known for at least half of it. Nothing is interpolated: a forecast
+        is scored against what was measured.
+
+        The plain mean of the rows in a bin, which this replaces, is that
+        average only for a sensor recorded at an even rate. A load that
+        reports often while running and once when it stops was scored
+        against a value near its running power, and a bin in which it held
+        one value was not scored at all.
+
+        With ``since``, the scan starts at the last record before it, whose
+        state the first bin opens with, and the table starts at the bin
+        holding ``since``. Callers hold ``self._lock``.
+        """
+        from ml_forecast_lab.preprocessing import held_state_mean
+
+        if since_str:
+            cursor.execute(
+                f"SELECT ds, value FROM {actuals_table} "
+                f"WHERE ds >= COALESCE((SELECT MAX(ds) FROM {actuals_table} "
+                "WHERE ds < ?), ?) ORDER BY ds",
+                (since_str, since_str),
+            )
+        else:
+            cursor.execute(f"SELECT ds, value FROM {actuals_table} ORDER BY ds")
+        rows = cursor.fetchall()
+        cursor.execute(
+            "CREATE TEMP TABLE _mlfl_actuals_grid_tmp (grid_dt TEXT, value REAL)"
+        )
+        if not rows:
+            return
+        stamps = pd.to_datetime([r[0] for r in rows], format="ISO8601")
+        if stamps.tz is not None:
+            stamps = stamps.tz_convert(None)
+        series = pd.Series(
+            [float("nan") if r[1] is None else r[1] for r in rows],
+            index=stamps, dtype="float64",
+        )
+        gap_minutes = self._actuals_gap_minutes.get(
+            actuals_table, self._DEFAULT_ACTUALS_GAP_MINUTES,
+        )
+        grid = held_state_mean(
+            series, f"{int(interval_sec)}s",
+            max_empty_bins=max(1, int(gap_minutes * 60 // interval_sec)),
+            origin="epoch",
+        ).dropna()
+        if since_str:
+            first_bin = pd.Timestamp(since_str).floor(f"{int(interval_sec)}s")
+            grid = grid[grid.index >= first_bin]
+        cursor.executemany(
+            "INSERT INTO _mlfl_actuals_grid_tmp (grid_dt, value) VALUES (?, ?)",
+            [(t.strftime("%Y-%m-%d %H:%M:%S"), float(v)) for t, v in grid.items()],
+        )
 
     @staticmethod
     def _drop_bin_in_progress(cursor, relation: str) -> None:

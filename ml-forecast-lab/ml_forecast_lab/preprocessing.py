@@ -738,6 +738,144 @@ def mask_stuck_spans(
     return out, counts
 
 
+# v2.64.0: an interval has a value when the sensor's state is known for at
+# least this share of it. Below that the interval is a gap: the mean of a
+# few seconds before a sensor went quiet is not the mean of the half-hour.
+MIN_KNOWN_FRACTION = 0.5
+
+
+def held_state_mean(
+    series: pd.Series,
+    freq: str,
+    max_empty_bins: Optional[int] = None,
+    hold_through_unknown: bool = False,
+    min_known_fraction: float = MIN_KNOWN_FRACTION,
+    origin: str = 'start_day',
+) -> pd.Series:
+    """
+    Time average of a sensor's state over each grid interval (v2.64.0).
+
+    Home Assistant records a sensor when its value changes, and the value
+    holds until the next record. The mean of an interval is therefore the
+    average of that step function over time, which is also how Home
+    Assistant's own statistics define it. The plain mean of the recorded
+    rows is that only for a sensor that records at an even rate: a load
+    that reports every few seconds while running and once when it stops
+    was labelled near its running power, and an interval with no record
+    in it, during which the sensor held one value, had no mean at all.
+
+    Parameters
+    ----------
+    series : pd.Series
+        Recorded states on a DatetimeIndex. A NaN row is a record of the
+        sensor having no value (``unavailable``, ``unknown``): the state
+        is unknown from that row to the next.
+    max_empty_bins : int, optional
+        A silence that leaves more than this many whole intervals without
+        a record is not taken as the value holding: from the record before
+        it to the record after it the state is unknown. ``None`` trusts
+        every silence.
+    hold_through_unknown : bool
+        Carry the last numeric value through ``unavailable`` rows too (the
+        ``ffill`` gap handling).
+    min_known_fraction : float
+        Share of an interval the state must be known for. Intervals below
+        it are NaN.
+    origin : str
+        Passed to ``resample``. ``'start_day'`` is the grid the pipeline
+        has always used; ``'epoch'`` is the one the accuracy queries bin
+        forecast targets on.
+
+    Returns
+    -------
+    pd.Series
+        One value per interval from the first record's interval to the
+        last record's, NaN where the state was not known for long enough.
+        An interval over which one value held is that value exactly.
+    """
+    s = series[~series.index.duplicated(keep='last')].sort_index()
+    if len(s) == 0 or not s.notna().any():
+        return pd.Series([], dtype='float64', index=pd.DatetimeIndex([]))
+    grid = s.resample(freq, origin=origin).size().index
+    step_ns = int(pd.Timedelta(freq).value)
+    edges = np.append(grid.asi8, grid.asi8[-1] + step_ns)
+    t = s.index.asi8
+    v = s.to_numpy(dtype='float64')
+    if hold_through_unknown:
+        v = pd.Series(v).ffill().to_numpy()
+    known = np.isfinite(v)
+    if max_empty_bins is not None:
+        row_bin = np.searchsorted(edges, t, side='right') - 1
+        # The last record holds to the end of its own interval.
+        next_bin = np.append(row_bin[1:], row_bin[-1])
+        known &= (next_bin - row_bin - 1) <= int(max_empty_bins)
+
+    # Every stretch between two neighbouring cuts lies in one interval and
+    # under one record.
+    cuts = np.union1d(t, edges)
+    cuts = cuts[(cuts >= edges[0]) & (cuts <= edges[-1])]
+    seg_start = cuts[:-1]
+    seconds = (cuts[1:] - seg_start) / 1e9
+    state = np.searchsorted(t, seg_start, side='right') - 1
+    seg_bin = np.searchsorted(edges, seg_start, side='right') - 1
+    has_state = state >= 0
+    held = has_state & known[np.where(has_state, state, 0)]
+    value = np.where(held, v[np.where(has_state, state, 0)], 0.0)
+    weight = np.where(held, seconds, 0.0)
+
+    n_bins = len(grid)
+    known_seconds = np.bincount(seg_bin, weights=weight, minlength=n_bins)
+    total = np.bincount(seg_bin, weights=weight * value, minlength=n_bins)
+    low = np.full(n_bins, np.inf)
+    high = np.full(n_bins, -np.inf)
+    np.minimum.at(low, seg_bin[held], value[held])
+    np.maximum.at(high, seg_bin[held], value[held])
+
+    with np.errstate(invalid='ignore', divide='ignore'):
+        mean = total / known_seconds
+    # A weighted mean lies between the values it is taken over; rounding
+    # must not move it outside, nor off the value when there is only one.
+    mean = np.clip(mean, low, high)
+    enough = known_seconds >= float(min_known_fraction) * (step_ns / 1e9)
+    mean = np.where(enough & (known_seconds > 0), mean, np.nan)
+    return pd.Series(mean, index=grid, dtype='float64')
+
+
+def _bridge_short_gaps(resampled: pd.Series, max_steps: int) -> pd.Series:
+    """Fill the gaps that fit wholly within ``max_steps`` intervals.
+
+    v2.64.0: a gap between two measured intervals is filled, by a straight
+    line between them, only when the whole of it is within the limit.
+    Before, the first ``max_steps`` intervals of a gap of any length were
+    filled with a ramp towards the reading that ended it: values nobody
+    measured, which a later reading could change. A gap still open at the
+    end of the series is held at the last value while it is within the
+    limit, and one at the head takes the first measured value under the
+    same condition.
+    """
+    resampled = resampled.astype('float64')
+    isna = resampled.isna().to_numpy()
+    if not isna.any() or isna.all():
+        return resampled
+    measured = np.flatnonzero(~isna)
+    first, last = int(measured[0]), int(measured[-1])
+    position = np.arange(len(resampled))
+    # Length of the run of equal flags each interval belongs to.
+    starts = np.flatnonzero(np.diff(np.concatenate([[~isna[0]], isna])) != 0)
+    run_length = np.diff(np.append(starts, len(isna)))
+    length = np.repeat(run_length, run_length)
+    short = isna & (position > first) & (position < last) & (length <= max_steps)
+    out = resampled.to_numpy(copy=True)
+    if short.any():
+        line = resampled.interpolate(method='linear', limit_area='inside').to_numpy()
+        out[short] = line[short]
+    if 0 < len(out) - 1 - last <= max_steps:
+        out[last + 1:] = out[last]
+    if 0 < first <= max_steps:
+        out[:first] = out[first]
+    return pd.Series(out, index=resampled.index, dtype='float64')
+
+
 def resample_to_grid(
     series: pd.Series,
     freq: str,
@@ -750,59 +888,66 @@ def resample_to_grid(
 
     Parameters
     ----------
+    method : str
+        ``mean`` is the time average of the held state (see
+        ``held_state_mean``): each record holds until the next, so an
+        interval with no record in it has the value the sensor held. The
+        other methods aggregate the records that fall in each interval.
     gap_handling : {'ffill', 'interpolate', 'mask'}, default 'ffill'
-        How to fill the gaps that resampling introduces. ``ffill`` is the
-        legacy behaviour (propagate the last observed value across any gap).
-        ``interpolate`` linearly interpolates gaps up to ``gap_max_minutes``
-        and leaves longer gaps as NaN. ``mask`` leaves every gap as NaN so
+        What to do where the value is not known. For ``mean`` that is where
+        the sensor was unavailable, or recorded nothing for more than
+        ``gap_max_minutes`` of whole intervals; for the other methods, an
+        interval with no record. ``ffill`` is the legacy behaviour
+        (propagate the last observed value across any gap). ``interpolate``
+        fills the gaps that fit wholly within ``gap_max_minutes`` and
+        leaves longer ones as NaN. ``mask`` leaves every gap as NaN so
         downstream dropna removes the rows entirely.
     gap_max_minutes : int, default 90
-        Maximum interpolation horizon when ``gap_handling='interpolate'``.
+        Longest gap ``interpolate`` fills, and for ``mean`` the longest
+        silence taken as the value holding (``interpolate`` and ``mask``).
     """
     if not isinstance(series, pd.Series):
         raise TypeError('series must be a pandas Series')
     if not isinstance(series.index, pd.DatetimeIndex):
         raise TypeError('series must have DatetimeIndex')
 
-    series = series.copy().dropna()
-    if len(series) == 0:
+    if series.notna().sum() == 0:
         logger.warning('Empty series after dropna')
         return pd.Series([], dtype='float64')
 
-    if method == 'forward_fill':
-        resampled = series.resample(freq).last()
+    try:
+        inferred = pd.Timedelta(freq)
+        interval_min = max(1, int(inferred.total_seconds() // 60))
+    except Exception:
+        interval_min = 30
+    max_steps = max(1, int(gap_max_minutes // interval_min))
+    legacy_fill = gap_handling not in ('mask', 'interpolate')
+
+    if method == 'mean':
+        # NaN rows stay in: they are where the sensor stopped having a
+        # value, which is what separates an outage from a value that held.
+        resampled = held_state_mean(
+            series, freq,
+            max_empty_bins=None if legacy_fill else max_steps,
+            hold_through_unknown=legacy_fill,
+            min_known_fraction=0.0 if legacy_fill else MIN_KNOWN_FRACTION,
+        )
     else:
-        resampled = getattr(series.resample(freq), method)()
+        series = series.copy().dropna()
+        if method == 'forward_fill':
+            resampled = series.resample(freq).last()
+        else:
+            resampled = getattr(series.resample(freq), method)()
 
     if gap_handling == 'mask':
         return resampled.astype('float64')
 
     if gap_handling == 'interpolate':
-        # Linear interpolation, but capped at gap_max_minutes so a multi-hour
-        # outage isn't smoothed into a synthetic ramp.
-        try:
-            inferred = pd.Timedelta(freq)
-            interval_min = max(1, int(inferred.total_seconds() // 60))
-        except Exception:
-            interval_min = 30
-        max_steps = max(1, int(gap_max_minutes // interval_min))
-        resampled = resampled.interpolate(
-            method='linear', limit=max_steps, limit_direction='forward'
-        )
-        # Leading NaNs (before the first observation) still need a value;
-        # back-fill ONLY those so the dataframe construction doesn't drop
-        # them. A blanket ``bfill()`` would also reach backwards across
-        # every interior gap that exceeds ``max_steps`` and fill it with
-        # the next observation — e.g. an overnight PV gap would inherit
-        # the following morning's value, planting non-zero readings into
-        # the small hours (lookahead leakage). Restricting the back-fill
-        # to the head leaves interior gaps as NaN so downstream dropna /
-        # idle-value handling deals with them.
-        first_valid = resampled.first_valid_index()
-        if first_valid is not None:
-            head = resampled.index <= first_valid
-            resampled.loc[head] = resampled.loc[head].bfill()
-        return resampled.astype('float64')
+        # v2.64.0: only the gaps that fit wholly within gap_max_minutes,
+        # at the head of the series too. A blanket ``bfill()`` would reach
+        # backwards across every longer gap and plant the following
+        # morning's value into an overnight PV gap (lookahead leakage).
+        return _bridge_short_gaps(resampled, max_steps)
 
     # Default / legacy: forward-fill, then back-fill leading NaNs.
     resampled = resampled.ffill()
@@ -829,8 +974,9 @@ def clip_outliers(
     positive_only : bool, default False
         Legacy alias for ``lower_bound='zero'`` when ``lower_bound='auto'``.
     method : {'quantile', 'mad', 'off'}, default 'quantile'
-        ``mad`` uses median ± 3.5 · MAD (Iglewicz-Hoaglin). ``off`` returns
-        the series unchanged.
+        ``mad`` clips where the Iglewicz-Hoaglin modified z-score,
+        0.6745 · |x − median| / MAD, exceeds 3.5, and never inside the
+        bounds ``quantile`` would use. ``off`` returns the series unchanged.
     lower_bound : {'auto', 'zero', 'symmetric', 'off'}, default 'auto'
         Lower-bound policy for ``method='quantile'``. ``auto`` uses zero
         when ``positive_only`` is True else the symmetric (1-q) quantile.
@@ -850,26 +996,35 @@ def clip_outliers(
         logger.warning('Insufficient data for outlier clipping')
         return series
 
+    upper = non_null.quantile(quantile) if 0 < quantile < 1 else non_null.max()
+    if lower_bound == 'off':
+        lower = float(non_null.min())
+    elif lower_bound == 'zero':
+        lower = 0.0
+    elif lower_bound == 'symmetric':
+        lower = non_null.quantile(1 - quantile) if 0 < quantile < 1 else non_null.min()
+    else:  # 'auto'
+        lower = 0.0 if positive_only else (
+            non_null.quantile(1 - quantile) if 0 < quantile < 1 else non_null.min()
+        )
+
     if method == 'mad':
         median = float(non_null.median())
         mad = float((non_null - median).abs().median())
         if mad == 0:
             return series
-        k = 3.5
-        lower = median - k * mad
-        upper = median + k * mad
+        # v2.64.0: the modified z-score carries the 0.6745 that makes the
+        # MAD a standard deviation for normal data; without it the band
+        # was 2.4 standard deviations wide and cut 2% of a normal sample.
+        k = 3.5 / 0.6745
+        # And never inside the quantile bounds. On a target that sits at a
+        # background level most of the time the MAD measures the
+        # background alone, and median + k · MAD lies just above it: every
+        # draw of an intermittent load was clipped to that.
+        lower = min(median - k * mad, float(lower))
+        upper = max(median + k * mad, float(upper))
         if positive_only:
             lower = max(lower, 0.0)
-    else:
-        upper = non_null.quantile(quantile)
-        if lower_bound == 'off':
-            lower = float(non_null.min())
-        elif lower_bound == 'zero':
-            lower = 0.0
-        elif lower_bound == 'symmetric':
-            lower = non_null.quantile(1 - quantile)
-        else:  # 'auto'
-            lower = 0.0 if positive_only else non_null.quantile(1 - quantile)
 
     clipped = series.clip(lower, upper)
     n_clipped = (clipped != series).sum()
@@ -934,6 +1089,79 @@ def invert_log_transform(
     inverted = np.exp(series) - shift
 
     return inverted
+
+
+# v2.64.0: limits on the level factor of a log_transform experiment. The
+# factor is exp(variance / 2) for log-normal scatter, so 4 covers a
+# standard deviation of about 1.7 in log space; past that the transform is
+# the wrong tool for the sensor and the factor is capped, not trusted.
+LOG_LEVEL_FACTOR_BOUNDS = (0.5, 4.0)
+
+
+def log_level_factor(measured_log, forecast_log, weights=None) -> float:
+    """Factor that brings forecasts made in ``log1p`` space to the level
+    of the measured values once both are back in the sensor's units.
+
+    A model fitted to ``log1p(y)`` forecasts the mean of the logarithm.
+    ``expm1`` of that is the typical value, which lies below the mean
+    whenever the values scatter, by more the wider the scatter: published
+    as it is, every value and every total summed from them is low. The
+    factor is ``sum(measured) / sum(expm1(forecast))`` over forecasts the
+    model made for values it was fitted on, so that those forecasts total
+    what was measured; the forecast's shape is untouched.
+
+    ``measured_log`` and ``forecast_log`` are in ``log1p`` space and of one
+    shape; cells where either is not finite are left out. ``weights``
+    (one per row, or of the same shape) are the fit's sample weights, so a
+    recency-weighted fit is levelled against the same weighted total.
+
+    Returns 1.0 when either total is not positive and finite, and clips to
+    ``LOG_LEVEL_FACTOR_BOUNDS``.
+    """
+    try:
+        y = np.asarray(measured_log, dtype=float)
+        f = np.asarray(forecast_log, dtype=float)
+        if y.shape != f.shape or y.size == 0:
+            return 1.0
+        w = np.ones_like(y)
+        if weights is not None:
+            w_in = np.asarray(weights, dtype=float)
+            if w_in.shape != y.shape and w_in.ndim == 1 and len(w_in) == len(y):
+                w_in = w_in.reshape((-1,) + (1,) * (y.ndim - 1))
+            w_in = np.broadcast_to(w_in, y.shape)
+            if np.all(np.isfinite(w_in)) and w_in.sum() > 0:
+                w = w_in
+        with np.errstate(over='ignore', invalid='ignore'):
+            y_units = np.expm1(y)
+            f_units = np.maximum(np.expm1(f), 0.0)
+        ok = np.isfinite(y_units) & np.isfinite(f_units)
+        measured = float(np.sum(w[ok] * y_units[ok]))
+        forecast = float(np.sum(w[ok] * f_units[ok]))
+    except Exception:
+        return 1.0
+    if not (np.isfinite(measured) and np.isfinite(forecast)):
+        return 1.0
+    if measured <= 0 or forecast <= 0:
+        return 1.0
+    return float(np.clip(measured / forecast, *LOG_LEVEL_FACTOR_BOUNDS))
+
+
+def level_log_forecast(forecast_log, factor: float):
+    """``forecast_log`` with its ``expm1`` multiplied by ``factor``, still
+    in ``log1p`` space: ``log1p(factor * max(expm1(forecast), 0))``.
+
+    For callers that keep forecasts in log space and invert them later
+    (the benchmark's scoring). A factor of exactly 1.0 returns the input
+    untouched, so an experiment the factor does not move is bit-identical.
+    """
+    if forecast_log is None or float(factor) == 1.0:
+        return forecast_log
+    arr = np.asarray(forecast_log)
+    with np.errstate(over='ignore', invalid='ignore'):
+        levelled = np.log1p(
+            float(factor) * np.maximum(np.expm1(arr.astype(float)), 0.0)
+        )
+    return levelled.astype(arr.dtype if arr.dtype.kind == 'f' else float)
 
 
 def subtract_series(

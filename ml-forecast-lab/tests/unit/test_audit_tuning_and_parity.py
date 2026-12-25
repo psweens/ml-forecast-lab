@@ -17,12 +17,13 @@ Tuning (met since v2.62.0):
 Production against benchmark:
 
 - ``recency_half_life_days`` weights the production fit as it weights the
-  benchmark fit;
+  benchmark fit (met since v2.64.0);
 - a benchmark leaves the forecast log of the model that is publishing alone
   (met since v2.60.0);
 - a channel that was constant over the past window does not distort the
-  forecast of a backend with instance normalisation;
-- ``log_transform`` leaves the level of the published forecast unchanged.
+  forecast of a backend with instance normalisation (met since v2.64.0);
+- ``log_transform`` leaves the level of the published forecast unchanged
+  (met since v2.64.0).
 
 Except for the instance-normalisation checks, which train ``dlinear`` briefly,
 the forecasters are small fixed rules: the outcome follows from the data and
@@ -472,11 +473,6 @@ class TestRecencyWeighting:
         app._forecast_with_cached = app.load_config
         return app, exp, backend
 
-    @pytest.mark.xfail(
-        strict=True, raises=AssertionError,
-        reason="recency_half_life_days weights the benchmark's training samples "
-               "but the production retrain fits with equal weights",
-    )
     @pytest.mark.parametrize("name", sorted(BACKENDS))
     def test_production_fit_is_weighted(self, tmp_path, monkeypatch, name):
         app, exp, backend = self._app(
@@ -634,12 +630,6 @@ class TestChannelsConstantOverThePastWindow:
         )
         return float(np.abs(published[0] / unit - cycle[:HORIZON]).mean())
 
-    @pytest.mark.xfail(
-        strict=True, raises=AssertionError,
-        reason="instance normalisation divides a channel that was constant over "
-               "the past window by almost zero, so its future values reach the "
-               "model hundreds of standard units out and distort the forecast",
-    )
     @pytest.mark.parametrize("unit", [1.0, 1000.0], ids=["kilowatts", "watts"])
     def test_forecast_from_the_end_of_a_weekend(self, tmp_path, monkeypatch, unit):
         error = self._published_error(tmp_path, monkeypatch, unit)
@@ -701,11 +691,6 @@ class TestLogTransformLevel:
         level = self._published_level(tmp_path, monkeypatch, backend, False)
         assert level == pytest.approx(1.0, abs=0.15)
 
-    @pytest.mark.xfail(
-        strict=True, raises=AssertionError,
-        reason="with log_transform the forecast is the exponential of a mean of "
-               "logarithms, so published values and their daily total are low",
-    )
     @pytest.mark.parametrize("backend", sorted(BACKENDS))
     def test_level_with_the_transform(self, tmp_path, monkeypatch, backend):
         level = self._published_level(tmp_path, monkeypatch, backend, True)

@@ -4,7 +4,9 @@ Every scenario feeds the app a sensor that follows a simple rule, so the value
 of each grid interval can be worked out by hand and compared with the label
 the app trains on, scores against, or feeds to a model.
 
-Defects pinned (all live in v2.59.0; each is an ``xfail`` until it is fixed):
+Defects pinned (all live in v2.59.0). Each was a strict ``xfail`` until its
+fix; all are fixed since v2.64.0 except the interval in progress, which
+still carries the marker:
 
 - Home Assistant records a sensor only when its value changes, but a power
   target's interval label is the plain mean of the recorded rows. A load that
@@ -196,9 +198,6 @@ def _assert_labels_are_average_power(tmp_db, shape, on_change):
     )
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "a power label is the plain mean of the recorded changes, not the average "
-    "power over the interval"))
 @pytest.mark.parametrize("shape", SHAPES)
 def test_label_is_average_power_when_only_changes_are_recorded(tmp_db, shape):
     _assert_labels_are_average_power(tmp_db, shape, on_change=True)
@@ -247,9 +246,6 @@ def _error_of_a_perfect_power_forecast(tmp_db, monkeypatch, on_change):
     return float(np.mean(curve["mae"]))
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "accuracy compares a power forecast with the plain mean of the recorded "
-    "changes, so a forecast of the true average power scores a large error"))
 def test_perfect_power_forecast_scores_no_error(tmp_db, monkeypatch):
     mae = _error_of_a_perfect_power_forecast(tmp_db, monkeypatch, on_change=True)
     assert mae <= 0.20, f"a perfect forecast of a 2 kW load scored MAE {mae:.3f} kW"
@@ -286,9 +282,6 @@ def _outage_labels(tmp_db, hours, level_after=9.0, interval=INTERVAL):
     return y[inside]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "interpolation fills the first gap_max_minutes of a longer gap with values "
-    "that were never measured"))
 @pytest.mark.parametrize("interval", [30, 5])
 def test_long_outage_has_no_labels(tmp_db, interval):
     """``gap_max_minutes`` is 90 by default: "Gaps longer than this are left
@@ -301,9 +294,6 @@ def test_long_outage_has_no_labels(tmp_db, interval):
     )
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "the values filled into a long gap lean towards the reading that ends it, "
-    "so a later reading changes earlier labels"))
 def test_reading_after_a_long_outage_does_not_change_labels_before_it(tmp_path):
     high = _outage_labels(str(tmp_path / "a.db"), hours=6, level_after=9.0)
     low = _outage_labels(str(tmp_path / "b.db"), hours=6, level_after=3.0)
@@ -320,9 +310,6 @@ def test_short_outage_is_bridged(tmp_db):
     assert labels.between(1.0, 9.02).all()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "a load that sits at zero for hours is labelled with a ramp up to its next "
-    "session"))
 def test_idle_load_is_not_labelled_as_running(tmp_db):
     """A 7 kW car charger, on from 19:00 to 22:00. It records nothing while
     idle, so an idle interval's label is 0 or absent, never power."""
@@ -500,9 +487,6 @@ def _share_removed(tmp_path, rows, method, **kw):
     return 1.0 - float(kept.sum() / full.sum())
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "outlier_method mad clips an intermittent target just above its background "
-    "and removes most of its use"))
 def test_mad_keeps_the_use_of_an_intermittent_target(tmp_path):
     """A daily counter with a small background and draws in about a fifth of
     slots. ``mad`` is documented as "less aggressive than the quantile clip on
@@ -559,9 +543,6 @@ def _house_without_the_charger(tmp_db, interval, source):
     return float(y[(y.index.hour >= 2) & (y.index.hour < 4)].mean())
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "an energy counter's kWh per interval is subtracted from a power target's "
-    "kW, leaving most of the load in"))
 @pytest.mark.parametrize("interval", [5, 15, 30])
 def test_energy_counter_is_fully_removed_from_a_power_target(tmp_db, interval):
     net = _house_without_the_charger(tmp_db, interval, "cumulative_daily")

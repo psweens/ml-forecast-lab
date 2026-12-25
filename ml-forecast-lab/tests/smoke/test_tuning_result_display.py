@@ -1,6 +1,6 @@
 """The Tuning tab says which trial is applied and on what basis (v2.62.0).
 
-Up to v2.61.0 the tab showed a "composite" that was, once a run finished, a
+Up to v2.60.0 the tab showed a "composite" that was, once a run finished, a
 one-step MAE of the comparison, listed its trials by one-step MAE, and
 called the default-versus-tuned comparison a holdout although the search had
 scored every trial on those rows. These render the real page from a stored
