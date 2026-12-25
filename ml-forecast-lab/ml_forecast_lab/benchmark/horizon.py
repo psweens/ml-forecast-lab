@@ -309,6 +309,11 @@ class HorizonEvaluation:
     evaluation_days: float
     enough_evidence: bool
     coverage_level: float
+    # v2.62.0: how far each scored forecast reaches past its issue time, in
+    # days. Forecasts issued less than this apart share targets, which
+    # ``compare_with_production`` has to know to find issue days that do
+    # not. None on an evaluation assembled by hand: reach unknown.
+    horizon_days: Optional[float] = None
 
     def table(self) -> pd.DataFrame:
         rows = [s.summary() for s in self.scores.values()]
@@ -378,8 +383,9 @@ def level_conditioned_offsets(
     lead then give a band that widens along the horizon; without the leads
     every step gets the width of all leads together, too wide for the next
     interval and too narrow for the last. The grouping by forecast size is
-    unchanged. v2.60.0: the published band passes the leads; the
-    evaluation's ``'level'`` distribution does not yet.
+    unchanged. The published band passes each step's own lead (v2.60.0);
+    the evaluation's ``'level'`` distribution passes leads grouped in
+    ``lead_bucket`` steps (v2.62.0).
 
     Returns an array of shape ``(len(new_predicted), len(levels))`` to add
     to the new forecasts, or ``None`` when there are fewer than
@@ -470,6 +476,13 @@ def _residual_quantiles(
         condition, point, origin_pos, horizon, lead_bucket,
         future_times, interval_minutes, tz,
     )
+    # v2.62.0: the 'level' distribution scales its errors by lead, as the
+    # published band does (v2.60.0), so the distribution that is scored
+    # widens along the horizon like the one that is published. Leads are
+    # grouped in ``lead_bucket`` steps: issue times are a few per fold, far
+    # sparser than the published forecast log, and a single step has too
+    # few errors for a stable scale.
+    lead_of = np.arange(H) // max(1, int(lead_bucket))
     for i in range(n_orig):
         # Earlier origins whose horizon ended at or before this issue time.
         prior = np.flatnonzero(origin_pos + H <= origin_pos[i])
@@ -479,6 +492,7 @@ def _residual_quantiles(
         if condition == 'level':
             offsets = level_conditioned_offsets(
                 point[prior], prior_err, point[i], QUANTILE_LEVELS,
+                lead=np.tile(lead_of, (prior.size, 1)), new_lead=lead_of,
             )
             if offsets is not None:
                 out[i] = point[i, :, None] + offsets
@@ -659,12 +673,12 @@ def evaluate_forecasters(
         prob_ok &= np.isfinite(quant).all(axis=-1)
     scored_origins = prob_ok.any(axis=1)
     steps_per_day = max(1, 1440 // max(1, int(interval_minutes)))
-    if scored_origins.any():
-        idx = np.flatnonzero(scored_origins)
-        span = origin_pos[idx[-1]] + horizon - origin_pos[idx[0]]
-        evaluation_days = span / steps_per_day
-    else:
-        evaluation_days = 0.0
+    # v2.62.0: the days of target that were scored, counted once however
+    # many forecasts cover them. The span from the first scored forecast to
+    # the end of the last also counted the days in between that no scored
+    # forecast reached, and passed the MIN_EVALUATION_DAYS gate on them.
+    slots = np.add.outer(origin_pos, np.arange(horizon))
+    evaluation_days = np.unique(slots[prob_ok]).size / steps_per_day
 
     truth_profile_sd = float(np.nanstd(np.where(prob_ok, actual, np.nan)))
     leads = np.arange(horizon) // lead_bucket
@@ -728,6 +742,7 @@ def evaluate_forecasters(
         evaluation_days=float(evaluation_days),
         enough_evidence=evaluation_days >= MIN_EVALUATION_DAYS,
         coverage_level=coverage_level,
+        horizon_days=float(horizon) * max(1, int(interval_minutes)) / 1440.0,
     )
 
 
@@ -773,41 +788,197 @@ def select_by_crps(
     return (pool[0]['name'] if pool else None), rows
 
 
+# --------------------------------------------------------------------------
+# Comparison with the production model
+# --------------------------------------------------------------------------
+
+# v2.62.0: the comparison is decided on blocks — issue days whose forecasts
+# share no target — by giving each block a sign at random. With fewer than
+# six blocks no arrangement of signs is rarer than one in twenty, so no
+# difference, however regular, can be told from chance.
+MIN_COMPARISON_BLOCKS = 6
+COMPARISON_LEVEL = 0.95
+# Every arrangement of signs is examined up to this many blocks (2^13 of
+# them, the first block's sign being immaterial); beyond it, as many seeded
+# draws.
+SIGN_PATTERNS_EXACT_BLOCKS = 14
+SIGN_PATTERN_DRAWS = 2 ** (SIGN_PATTERNS_EXACT_BLOCKS - 1)
+
+
+def independent_issue_days(
+    origin_times: pd.DatetimeIndex, horizon_days: float,
+) -> np.ndarray:
+    """
+    Number the issue days whose forecasts share no target.
+
+    A forecast issued at *t* is scored on the targets up to *t* +
+    ``horizon_days``, so two forecasts issued less than a horizon apart are
+    scored on some of the same outcomes and their losses move together.
+    Days are taken in order: a day is kept when it starts at or after the
+    end of the last forecast of the day kept before it, and the days in
+    between are left out. With a one-day horizon and forecasts issued
+    through the day that is every second day; with a two-day horizon every
+    third; a day whose last forecast ends before midnight is followed
+    directly by the next.
+
+    Whole days are kept or left out, never part of one, so the kept
+    forecasts are issued at every time of day the full set is.
+
+    Returns one label per issue time: 0, 1, 2, ... for the kept days in
+    order, -1 for an issue time on a day left out.
+    """
+    times = pd.DatetimeIndex(origin_times)
+    day = times.normalize()
+    # Whole seconds: a horizon such as 40 half-hours is not a binary
+    # fraction of a day, and a nanosecond over would cost the day whose
+    # midnight the last forecast ends on.
+    reach = pd.Timedelta(seconds=round(max(0.0, float(horizon_days)) * 86400))
+    block = np.full(len(times), -1, dtype=int)
+    free_from = None
+    kept = 0
+    for start in day.unique().sort_values():
+        if free_from is not None and start < free_from:
+            continue
+        on_day = np.asarray(day == start)
+        block[on_day] = kept
+        kept += 1
+        free_from = times[on_day].max() + reach
+    return block
+
+
+def _sign_patterns(n_blocks: int, seed: int) -> np.ndarray:
+    """Rows of ±1, one sign per block; the first row leaves every block as
+    measured. All arrangements that differ by more than an overall sign up
+    to ``SIGN_PATTERNS_EXACT_BLOCKS`` blocks, seeded draws beyond."""
+    if n_blocks <= SIGN_PATTERNS_EXACT_BLOCKS:
+        count = 2 ** (n_blocks - 1)
+        bits = (np.arange(count)[:, None] >> np.arange(n_blocks - 1)) & 1
+        signs = np.ones((count, n_blocks), dtype=np.int8)
+        signs[:, 1:] = 1 - 2 * bits
+        return signs
+    rng = np.random.default_rng(seed)
+    signs = rng.integers(
+        0, 2, size=(SIGN_PATTERN_DRAWS, n_blocks), dtype=np.int8,
+    ) * 2 - 1
+    signs[0] = 1
+    return signs
+
+
 def paired_difference(
     candidate: np.ndarray, incumbent: np.ndarray, origin_times: pd.DatetimeIndex,
-    n_boot: int = 2000, seed: int = 0,
+    *, horizon_days: float = 0.0,
+    others: Optional[Sequence[np.ndarray]] = None, seed: int = 0,
 ) -> dict:
     """
-    Paired loss difference (candidate − incumbent) with a day-block bootstrap.
+    Paired loss difference (candidate − incumbent), and whether it is more
+    than equally good forecasters show by chance.
 
     Per-origin losses of two forecasters on the same origins are strongly
     correlated — both miss the same unforecastable events — so the paired
-    difference is far less noisy than either score. Origins issued on the
-    same day overlap in their targets, so days, not origins, are resampled.
+    difference is far less noisy than either score.
 
-    Returns the mean difference, its 95 % interval and a verdict:
-    ``'better'`` (interval entirely below zero), ``'worse'`` or
-    ``'indistinguishable'``.
+    v2.62.0: the verdict rests on blocks that share no target with one
+    another (``independent_issue_days``, from ``horizon_days``, how far a
+    forecast reaches past its issue time): the mean difference of each
+    kept issue day. Between equally good forecasters a block mean is as
+    likely to fall on either side of zero, whatever the other blocks do,
+    so the observed difference is set against the differences the same
+    block means give under every assignment of a sign to each block. No
+    variance has to be estimated from a handful of blocks, and the
+    stated rate holds for any number of them; below
+    ``MIN_COMPARISON_BLOCKS`` it cannot be met by any outcome and the
+    verdict says so. Resampling every issue day as if it were
+    independent, as before v2.62.0, called equally good forecasters
+    different in an eighth to a third of simulated benchmarks with a
+    one- or two-day horizon, against the one in twenty stated.
+
+    ``others`` are the per-origin losses, aligned with ``origin_times``,
+    of the other forecasters the candidate was picked from (NaN where one
+    has no score). The best of several equally good forecasters beats the
+    incumbent by more than one named beforehand does (taken for one, the
+    best of twelve was called different in a quarter to a half of
+    simulated benchmarks), so under each assignment of signs the largest
+    studentised difference shown by the candidate *or any of the others*
+    is recorded, and the candidate's own has to exceed what that maximum
+    reaches 19 times in 20.
+
+    Returns ``mean`` (difference over every issue time), ``lo`` and ``hi``
+    (95 % interval for the mean difference, simultaneous over the
+    candidate and ``others``; computed from the blocks and centred on the
+    mean of the block means, unbounded when no call is possible),
+    ``n_days`` (issue days), ``n_blocks`` (the days kept as blocks),
+    ``n_compared`` (the candidate plus ``others``) and ``verdict``:
+    ``'better'`` (the candidate's loss is lower and the interval lies
+    below zero), ``'worse'``, ``'indistinguishable'``, or
+    ``'insufficient'`` when there are too few blocks for any call.
     """
-    d = np.asarray(candidate, dtype=float) - np.asarray(incumbent, dtype=float)
+    cand = np.asarray(candidate, dtype=float)
+    inc = np.asarray(incumbent, dtype=float)
+    d = cand - inc
     keep = np.isfinite(d)
     d = d[keep]
-    days = np.asarray(pd.DatetimeIndex(origin_times)[keep].normalize())
-    uniq = np.unique(days)
-    if d.size == 0 or uniq.size < 2:
-        return {'mean': float('nan'), 'lo': float('nan'), 'hi': float('nan'),
-                'n_days': int(uniq.size), 'verdict': 'indistinguishable'}
-    groups = [d[days == u] for u in uniq]
-    rng = np.random.default_rng(seed)
-    means = np.empty(n_boot)
-    for b in range(n_boot):
-        pick = rng.integers(0, len(groups), size=len(groups))
-        means[b] = np.concatenate([groups[k] for k in pick]).mean()
-    lo, hi = np.quantile(means, [0.025, 0.975])
-    verdict = 'better' if hi < 0 else 'worse' if lo > 0 else 'indistinguishable'
-    return {'mean': float(d.mean()), 'lo': float(lo), 'hi': float(hi),
-            'n_days': int(uniq.size), 'verdict': verdict}
+    times = pd.DatetimeIndex(origin_times)[keep]
+    family = [d] + [
+        np.asarray(o, dtype=float)[keep] - inc[keep] for o in (others or [])
+    ]
+    result = {
+        'mean': float(d.mean()) if d.size else float('nan'),
+        'lo': float('-inf'), 'hi': float('inf'),
+        'n_days': int(times.normalize().nunique()), 'n_blocks': 0,
+        'n_compared': len(family), 'verdict': 'insufficient',
+    }
+    if d.size == 0:
+        return result
+    block = independent_issue_days(times, horizon_days)
+    n_blocks = int(block.max()) + 1
+    result['n_blocks'] = n_blocks
+    if n_blocks < MIN_COMPARISON_BLOCKS:
+        return result
 
+    # Block means, one column per forecaster compared. A block in which one
+    # of the others has no score drops out of that forecaster's sum only.
+    kept = block >= 0
+    diffs = np.column_stack(family)[kept]
+    scored = np.isfinite(diffs)
+    sums = np.zeros((n_blocks, diffs.shape[1]))
+    counts = np.zeros_like(sums)
+    np.add.at(sums, block[kept], np.where(scored, diffs, 0.0))
+    np.add.at(counts, block[kept], scored)
+    means = np.divide(sums, counts, out=np.zeros_like(sums), where=counts > 0)
+
+    # sum(sign * mean) / sqrt(sum(mean^2)) orders the arrangements exactly
+    # as the t statistic of the signed block means does, and its scale does
+    # not change with the signs.
+    scale = np.sqrt((means ** 2).sum(axis=0))
+    unit = np.divide(means, scale, out=np.zeros_like(means), where=scale > 0)
+    signs = _sign_patterns(n_blocks, seed)
+    largest = np.empty(len(signs))
+    observed = 0.0
+    for start in range(0, len(signs), 2048):
+        stat = signs[start:start + 2048] @ unit
+        if start == 0:
+            observed = float(stat[0, 0])
+        largest[start:start + 2048] = np.abs(stat).max(axis=1)
+    # The value the largest difference exceeds in at most 1 arrangement in
+    # 20; the measured arrangement is one of those counted.
+    allowed = int(np.floor((1.0 - COMPARISON_LEVEL) * len(largest) + 1e-9))
+    critical = float(np.sort(largest)[::-1][allowed])
+    beyond_chance = abs(observed) > critical
+
+    own = means[:, 0]
+    if critical ** 2 < n_blocks * (1.0 - 1e-12):
+        # The same threshold on the t scale, as a half-width.
+        t_critical = critical * np.sqrt((n_blocks - 1) / (n_blocks - critical ** 2))
+        half = t_critical * float(own.std(ddof=1)) / np.sqrt(n_blocks)
+        result['lo'] = float(own.mean() - half)
+        result['hi'] = float(own.mean() + half)
+    if beyond_chance and observed < 0 and result['mean'] < 0:
+        result['verdict'] = 'better'
+    elif beyond_chance and observed > 0 and result['mean'] > 0:
+        result['verdict'] = 'worse'
+    else:
+        result['verdict'] = 'indistinguishable'
+    return result
 
 
 def compare_with_production(
@@ -824,37 +995,74 @@ def compare_with_production(
     production model that was not scored on this benchmark. When the
     production model is the top model, returns ``{'same': True, ...}``.
     Otherwise compares the two on the issue times both were scored on with
-    ``paired_difference`` (per-origin CRPS, day-block bootstrap) and returns
-    ``top``, ``production``, ``same``, ``improvement`` (the top model's CRPS
-    reduction as a fraction of the production model's; negative if it is
-    worse there), ``n_days`` and ``verdict`` (``'better'``, ``'worse'`` or
-    ``'indistinguishable'``, for the top model).
+    ``paired_difference`` (per-origin CRPS) and returns ``top``,
+    ``production``, ``same``, ``improvement`` (the top model's CRPS
+    reduction as a fraction of the production model's, over every shared
+    issue time; negative if it is worse there), ``n_days`` (issue days
+    shared), ``n_blocks`` (the issue days, among those, whose forecasts
+    share no target: what the verdict rests on), ``min_blocks`` (how many
+    of those a verdict takes, ``MIN_COMPARISON_BLOCKS``), ``n_candidates``
+    (the candidate models the top one was the best of, the production
+    model included when it is one) and ``verdict`` for the top model:
+    ``'better'``, ``'worse'``, ``'indistinguishable'``, or
+    ``'insufficient'`` when fewer than ``min_blocks`` such days were
+    scored.
+
+    v2.62.0: the verdict allows for the top model having been picked
+    after the scores were seen. Every other candidate on the table goes
+    into the comparison with it (``paired_difference``'s ``others``), so
+    ``'better'`` means better than the best of that many equally good
+    models would look. Reference forecasts are not candidates and are
+    left out. The reach of a forecast comes from
+    ``evaluation.horizon_days``; an evaluation without one is taken not to
+    reach past its issue day.
     """
     if not top or not production:
         return None
     if top == production:
         return {'top': top, 'production': production, 'same': True,
-                'improvement': 0.0, 'n_days': None, 'verdict': None}
+                'improvement': 0.0, 'n_days': None, 'n_blocks': None,
+                'min_blocks': MIN_COMPARISON_BLOCKS, 'n_candidates': None,
+                'verdict': None}
     by_name = {r['name']: r for r in rows}
     prod_row = by_name.get(production)
     if prod_row is None or not np.isfinite(prod_row.get('crps', np.nan)):
         return None
-    a_sc, b_sc = evaluation.scores.get(top), evaluation.scores.get(production)
-    if (a_sc is None or b_sc is None
-            or a_sc.origin_crps is None or b_sc.origin_crps is None):
+
+    def per_origin(name: str) -> Optional[pd.Series]:
+        sc = evaluation.scores.get(name)
+        if sc is None or sc.origin_crps is None or sc.origin_times is None:
+            return None
+        s = pd.Series(np.asarray(sc.origin_crps, float),
+                      index=pd.DatetimeIndex(sc.origin_times))
+        return s[~s.index.duplicated()]
+
+    a, b = per_origin(top), per_origin(production)
+    if a is None or b is None:
         return None
-    a = pd.Series(np.asarray(a_sc.origin_crps, float),
-                  index=pd.DatetimeIndex(a_sc.origin_times))
-    b = pd.Series(np.asarray(b_sc.origin_crps, float),
-                  index=pd.DatetimeIndex(b_sc.origin_times))
-    a, b = a[~a.index.duplicated()], b[~b.index.duplicated()]
     common = a.index.intersection(b.index)
     if len(common) == 0:
         return None
+    others = []
+    for r in rows:
+        if not r.get('candidate') or r['name'] in (top, production):
+            continue
+        s = per_origin(r['name'])
+        if s is None:
+            continue
+        s = s.reindex(common).to_numpy()
+        if np.isfinite(s).any():
+            others.append(s)
     a, b = a.reindex(common).to_numpy(), b.reindex(common).to_numpy()
-    paired = paired_difference(a, b, common)
+    paired = paired_difference(
+        a, b, common, horizon_days=evaluation.horizon_days or 0.0,
+        others=others,
+    )
     base = float(np.nanmean(b))
     improvement = -paired['mean'] / base if np.isfinite(base) and base > 0 else float('nan')
     return {'top': top, 'production': production, 'same': False,
             'improvement': float(improvement), 'n_days': paired['n_days'],
+            'n_blocks': paired['n_blocks'],
+            'min_blocks': MIN_COMPARISON_BLOCKS,
+            'n_candidates': paired['n_compared'] + bool(prod_row.get('candidate')),
             'verdict': paired['verdict']}

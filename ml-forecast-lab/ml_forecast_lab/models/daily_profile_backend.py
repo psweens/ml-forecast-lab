@@ -100,6 +100,11 @@ class DailyProfileModel(ForecastModel):
     def model_family(self) -> str:
         return 'baseline'
 
+    @property
+    def history_before_window(self) -> int:
+        # The days the level is estimated from, plus the look-back.
+        return (int(self.level_days) + 2) * int(self.seasonal_period)
+
     def _reshape_to_sequences(self, X: np.ndarray) -> np.ndarray:
         n_samples, n_features = X.shape
         seq_len = self.sequence_length or n_features
@@ -167,7 +172,11 @@ class DailyProfileModel(ForecastModel):
         proj_total = float(np.sum(weights * np.asarray(totals)) / np.sum(weights))
         return proj_total, ref_total
 
-    def _per_window_predict(self, window: np.ndarray, n_horizons: int) -> np.ndarray:
+    def _per_window_predict(self, window: np.ndarray, n_horizons: int,
+                            before: Optional[np.ndarray] = None) -> np.ndarray:
+        # ``before``: the target directly before the window, oldest first;
+        # the tail stored at fit time when not given (v2.62.0).
+        tail = self._train_tail if before is None else before
         target_series = window[:, self.target_channel]
         if self._past_window_size is not None:
             past_len = min(self._past_window_size, len(target_series))
@@ -177,10 +186,10 @@ class DailyProfileModel(ForecastModel):
         period = self.seasonal_period
 
         # Build the level-estimation history from the window's past plus the
-        # cached training tail, so we have enough complete days even when a
+        # history before it, so we have enough complete days even when a
         # single window is shorter than level_days × period.
-        if self._train_tail is not None and len(self._train_tail) > 0:
-            history = np.concatenate([self._train_tail, past])
+        if tail is not None and len(tail) > 0:
+            history = np.concatenate([tail, past])
         else:
             history = past
 
@@ -194,7 +203,9 @@ class DailyProfileModel(ForecastModel):
 
         out = np.zeros(n_horizons, dtype=np.float32)
         for h in range(n_horizons):
-            offset = h + 1 - period
+            # v2.62.0: one period before output h (window position
+            # past_len + h). Was h + 1 - period, one row later.
+            offset = h - period
             if offset >= 0:
                 # Beyond one period ahead — recurse on already-forecast values
                 # (which are themselves scaled), keeping the day coherent.
@@ -203,8 +214,8 @@ class DailyProfileModel(ForecastModel):
                 idx = past_len + offset
                 if 0 <= idx < past_len:
                     base = target_series[idx]
-                elif self._train_tail is not None and len(self._train_tail) >= -idx:
-                    base = self._train_tail[idx]
+                elif tail is not None and len(tail) >= -idx:
+                    base = tail[idx]
                 elif past_len > 0:
                     base = target_series[past_len - 1]
                 else:
@@ -234,14 +245,17 @@ class DailyProfileModel(ForecastModel):
                 np.clip(out, None, observed_max, out=out)
         return out
 
-    def predict_sequence(self, X: np.ndarray) -> np.ndarray:
+    def predict_sequence(self, X: np.ndarray, history_before=None) -> np.ndarray:
         self._validate_fitted()
         if X.ndim != 3:
             raise ValueError(f"Expected 3-D windowed input, got shape {X.shape}")
         n_samples = X.shape[0]
         out = np.zeros((n_samples, self._n_horizons), dtype=np.float32)
         for i in range(n_samples):
-            out[i] = self._per_window_predict(X[i], self._n_horizons)
+            out[i] = self._per_window_predict(
+                X[i], self._n_horizons,
+                None if history_before is None else history_before[i],
+            )
         return out
 
     def predict(self, X: np.ndarray) -> np.ndarray:

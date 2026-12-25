@@ -1,9 +1,10 @@
 """
-Benchmark protocol: every backend judged on the same basis (v2.59.0).
+Benchmark protocol: every backend judged on the same basis (v2.62.0).
 
 A leaderboard, a published-forecast table and a "switch models" note are
 comparisons, and a comparison is only valid when both sides were measured
-the same way. Pins five places where they were not:
+the same way. Pins five places where they were not (found in v2.59.0, fixed
+in v2.62.0; each item describes the defect):
 
 - the one-step leaderboard scores a sequence backend on the head of each
   test fold (rows with a whole horizon still ahead of them) and a tabular
@@ -266,11 +267,6 @@ class TestSameRows:
                 f"one forecast, two {metric} values per fold; rows scored: {rows}"
             )
 
-    @pytest.mark.xfail(
-        strict=True, raises=AssertionError,
-        reason="A sequence backend is scored on only the start of each test "
-               "fold and a tabular backend on all of it.",
-    )
     def test_identical_forecasts_get_identical_fold_scores(self, two_weeks):
         self._assert_same_scores(two_weeks[0])
 
@@ -316,19 +312,9 @@ class TestSharedIssueTimes:
             f"cover {len(slots) / STEPS_PER_DAY:.1f}"
         )
 
-    @pytest.mark.xfail(
-        strict=True, raises=AssertionError,
-        reason="Tabular and sequence backends forecast from different issue "
-               "times, and only the few they share are scored.",
-    )
     def test_issue_times_are_shared_across_backends(self, six_weeks):
         self._assert_most_issue_times_are_scored(six_weeks)
 
-    @pytest.mark.xfail(
-        strict=True, raises=AssertionError,
-        reason="The days reported as scored are the span from the first to "
-               "the last scored forecast, including days without any.",
-    )
     def test_days_scored_counts_days_that_were_scored(self, six_weeks):
         self._assert_days_scored_hold_scored_targets(six_weeks, 24)
 
@@ -360,12 +346,6 @@ class TestOneScalePerFold:
                     f"{names[0]}: {first.round(3)}"
                 )
 
-    @pytest.mark.xfail(
-        strict=True, raises=AssertionError,
-        reason="mase and seasonal_mase are scaled by the full training fold "
-               "for a tabular backend and by its windows' labels for a "
-               "sequence backend.",
-    )
     def test_scale_does_not_depend_on_the_backend(self, two_weeks):
         self._assert_one_scale(two_weeks[0], list(TWINS))
 
@@ -452,23 +432,12 @@ class TestProductionComparison:
 
     LIMIT = 0.15
 
-    @pytest.mark.xfail(
-        strict=True, raises=AssertionError,
-        reason="Issue days are resampled as independent although their "
-               "forecasts cover the same targets, so the interval is too "
-               "narrow and equal models are called consistently different.",
-    )
     def test_equal_models_with_a_two_day_horizon(self):
         rate = _EquallyGoodModels(
             days=28, horizon=2 * STEPS_PER_DAY, n_models=2,
         ).false_alarm_rate(best_of_all=False)
         assert rate <= self.LIMIT, f"called consistently different in {rate:.0%}"
 
-    @pytest.mark.xfail(
-        strict=True, raises=AssertionError,
-        reason="The best of many models is compared with the production "
-               "model as if it had been picked before seeing the scores.",
-    )
     def test_best_of_twelve_equal_models(self):
         rate = _EquallyGoodModels(
             days=28, horizon=6, n_models=12,
@@ -500,12 +469,6 @@ class TestProductionComparison:
 # ---------------------------------------------------------------------
 
 class TestScoredFoldsWereTrained:
-    @pytest.mark.xfail(
-        strict=True, raises=AssertionError,
-        reason="The validation split leaves the first fold no training "
-               "windows, and the network is scored with its random initial "
-               "weights.",
-    )
     def test_every_scored_fold_has_a_trained_network(self, two_weeks):
         shown, network = two_weeks
         folds = shown["results"]["dlinear"].fold_metrics

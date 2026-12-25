@@ -38,7 +38,7 @@ The short version: **start with `lightgbm`, `xgboost`, `lstm`, and `cnn`.** Add 
 | Classical | `arima` (statsforecast) | Strong baseline on stationary univariate series | Univariate only — ignores covariates | Medium |
 | Classical | `ets` (statsforecast) | Exponential smoothing, good seasonal decomposition | Univariate only | Medium |
 | Classical | `theta` (statsforecast) | M3 competition winner, low-complexity | Univariate only | Fast |
-| Baseline | `seasonal_naive` | "Tomorrow looks like last week" — sanity check | Trivial — but if it wins, your sophisticated models are wasted | Trivial |
+| Baseline | `seasonal_naive` | "Tomorrow looks like today": repeats the reading from the same time one day earlier — sanity check | Trivial — but if it wins, your sophisticated models are wasted | Trivial |
 | Baseline | `seasonal_profile` | The mean at each time of day, weekdays and weekends separately — the model to beat on intermittent targets | No lags or covariates: it cannot react to what just happened | Trivial |
 | Baseline | `daily_profile` | Hierarchical: the recent day's shape scaled toward a projected daily total — nails day-level amplitude | Within-day timing is still seasonal-naive's; no covariates yet | Trivial |
 
@@ -76,7 +76,38 @@ A typical 60-day, 30-min experiment with default hyperparameters takes roughly:
 
 \* Zero-shot — no training happens at all; "fit" is a weight load (first ever use also downloads the pretrained weights from the Hugging Face Hub, ~5–30 MB, cached afterwards). Inference per window is a single CPU forward pass.
 
+`arima`, `ets`, `theta`, `chronos_bolt` and `ttm` do their work at forecast time, once per scored row. Since v2.62.0 every row of a test fold is scored for every backend (before, a sequence backend skipped the last `future_periods − 1` rows of each fold), so on a short history their benchmark time grew: with 14 days at 30 minutes and a 24-hour horizon, from 49 to 96 forecasts per fold.
+
 With 5 CV folds, multiply each by 5. A "throw everything at it" benchmark with all 32 backends enabled takes 1-2 hours on a Pi 5. A more reasonable setup with 6-8 selected backends finishes in 10-20 minutes.
+
+## The seasonal period, and the history a reference model reads
+
+`seasonal_naive`, `daily_profile`, `arima`, `ets` and `theta` have a
+`seasonal_period`, in steps. Left at 0 (the default on the Models page, and
+what an unset `model_params` entry means) it is one day in steps of the
+experiment's `interval_minutes`: 96 at 15 minutes, 48 at 30, 24 at hourly.
+Until v2.62.0 it was 48 steps at every interval, so the "vs Seasonal Naive"
+reference looked back 12 hours at 15 minutes and two days at hourly. A
+period set for a model is used as given, for example 168 for a weekly
+pattern on hourly data.
+
+The three classical backends refit on every window they forecast, and a
+seasonal fit gets expensive quickly: AutoARIMA takes about 0.5 s per refit
+at a 48-step season, 0.9 s at 96, 3 s at 144 and more than 90 s at 288. The
+automatic one-day period is therefore fitted as a season only up to 96
+steps. At intervals shorter than 15 minutes these backends fit no seasonal
+term (on the last 384 readings, about 0.1 s per refit) and are plain
+ARIMA / exponential smoothing / Theta references there; set a
+`seasonal_period` for the model to force a seasonal fit and accept the
+cost.
+
+These five backends and the two pretrained ones (`chronos_bolt`, `ttm`)
+read more target history than the one-day input window holds: a day back
+for the seasonal repeat, four seasons for a classical refit, the model's
+context length (about ten days) for a pretrained one. They are given the
+readings directly before each window, from the same grid the window was cut
+from. Until v2.62.0 they joined the window to a stretch saved at the last
+retrain, with whatever lay between the two missing.
 
 ## Pragmatic starter sets
 
@@ -142,4 +173,4 @@ If `seasonal_naive` wins or comes close, that's actionable information: your pro
 
 ## Tuning
 
-Once you've identified a winner, the **Tuning** tab runs Bayesian optimisation (Optuna TPE) on its hyperparameters. Default tuning budget is 40 trials per model — enough to rank hyperparameter configurations without wasting Pi compute. The "Apply Tuned Params, Promote & Retrain" button does what it says: writes the tuned params back to `mlfl.yaml`, promotes the model to production, and kicks off an immediate retrain so the new sensors start publishing within minutes.
+Once you've identified a winner, the **Tuning** tab runs Bayesian optimisation (Optuna TPE) on its hyperparameters. Default tuning budget is 40 trials per model — enough to rank hyperparameter configurations without wasting Pi compute. The search minimises the score the experiment selects its best model on (CRPS on the published forecast where the leaderboard selects on it, otherwise the production metric one step ahead) and offers the trial with the lowest value; the tab names the score and lists it per trial beside the value for the default parameters. Every trial is fitted and scored on the first 80% of the history, and the default-versus-tuned comparison is measured on the last 20% (marked in-sample when the history is too short to hold rows back). A neural trial trains the same extended windows as the benchmark and the retrain, under a 30-epoch cap. The "Apply Tuned Params, Promote & Retrain" button does what it says: writes the tuned params back to `mlfl.yaml`, promotes the model to production, and kicks off an immediate retrain so the new sensors start publishing within minutes.

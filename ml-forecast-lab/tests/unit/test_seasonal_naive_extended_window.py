@@ -27,6 +27,11 @@ These tests pin:
 - The exact "user PV chart" reproducer: a 48-period daily cycle
   in the past block, future block all zero, should produce a
   bell-curve prediction not a flat-zero line.
+
+v2.62.0: the look-back is exactly one period (``h - period``). It was
+``h + 1 - period``, one row later, so the forecast repeated yesterday one
+interval early; the recursion test below pinned that shift and now pins a
+whole period.
 """
 
 from __future__ import annotations
@@ -131,15 +136,15 @@ def test_extended_window_recursion_propagates_real_values_not_zeros():
     preds = model.predict_sequence(X)[0]  # (96,)
 
     # Horizons 0..47 read from past directly. Horizons 48..95 recurse
-    # through ``out[h + 1 - period]``. The headline assertion is that
+    # through ``out[h - period]``. The headline assertion is that
     # neither slice is all-zero — the recursion can't propagate
     # zeros from a broken past lookup (the v2.38.6 bug).
     assert preds[:period].sum() > 0
     assert preds[period:].sum() > 0
-    # The recursion shifts by one position (the formula in the model
-    # uses ``offset = h + 1 - period``, not ``h - period``), so
-    # ``preds[period+k] == preds[k+1]`` for k in [0, period-1).
-    np.testing.assert_array_equal(preds[period:2 * period - 1], preds[1:period])
+    # v2.62.0: the first day repeats the past block as it stands, and the
+    # second day repeats the first.
+    np.testing.assert_array_equal(preds[:period], past)
+    np.testing.assert_array_equal(preds[period:], preds[:period])
 
 
 def test_load_rejects_stale_pickle_without_past_window_size(tmp_path):

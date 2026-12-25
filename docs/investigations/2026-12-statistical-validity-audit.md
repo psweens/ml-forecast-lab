@@ -1,8 +1,10 @@
 # Statistical-validity audit (v2.59.0, 2026-12)
 
 **Status:** Open. Findings 1, 2 and 10 to 14 were fixed in v2.60.0
-([bands and published totals](2026-12-bands-and-published-totals.md)); the
-rest are pinned by failing tests and unfixed. Each open finding names a fix
+([bands and published totals](2026-12-bands-and-published-totals.md)) and
+findings 5 to 8 and 15 to 24 in v2.62.0
+([benchmark and tuning](2026-12-benchmark-and-tuning.md)); the rest are
+pinned by failing tests and unfixed. Each open finding names a fix
 direction, not a design.
 
 The audit looked for defects that raise no error but make a forecast, band,
@@ -79,6 +81,8 @@ For a power sensor, each interval's label is the plain average of the logged cha
 
 ### 5. Lagged covariates in tree benchmarks (high)
 
+**Fixed in v2.62.0.** See [benchmark and tuning](2026-12-benchmark-and-tuning.md).
+
 For a covariate with no forecast of its own (role: lagged, the default), the benchmark lets tree models see its real reading for the very interval being predicted, and for the whole day ahead. The live forecast only has the last reading, held flat, so the benchmark score is too good and tree models are ranked above models that are not given this information.
 
 - **Measured:** House load with a 2 kW device's meter as covariate, 30 days, app's own benchmark: LightGBM ranks first (CRPS 0.152 and 0.129 over two seeds); scored with the last reading held flat it ranks last (0.228 and 0.210), behind both a constant and yesterday's values. Its 24 h error with the reading held flat is 2.2 to 4.5 times the one measured the benchmark's way.
@@ -87,6 +91,8 @@ For a covariate with no forecast of its own (role: lagged, the default), the ben
 - **Tests:** `test_audit_tree_models.py::TestLaggedCovariatesAreHistoryOnly::test_horizon_score_does_not_use_readings_after_the_issue_time`, `test_audit_tree_models.py::TestLaggedCovariatesAreHistoryOnly::test_one_step_score_does_not_use_the_interval_being_predicted`
 
 ### 6. Tuning applies a different trial (high)
+
+**Fixed in v2.62.0.** See [benchmark and tuning](2026-12-benchmark-and-tuning.md).
 
 Tuning searches on one score but then applies a different trial, chosen by average rank on one-step MAE, RMSE and MASE. On burst-type demand the settings it applies are worse than leaving the defaults alone.
 
@@ -97,6 +103,8 @@ Tuning searches on one score but then applies a different trial, chosen by avera
 
 ### 7. Seasonal Naive reference period (high)
 
+**Fixed in v2.62.0.** See [benchmark and tuning](2026-12-benchmark-and-tuning.md).
+
 The Seasonal Naive reference always looks back 48 steps: 12 hours at 15 minutes, 2 days at hourly. With under about three weeks of history at 30 minutes, the first test fold's reference is one constant value. The 'vs Seasonal Naive' figure therefore flatters every other model.
 
 - **Measured:** Real household data, reference error against a true same-time-yesterday run through the same benchmark: 15 min +27% (house power) and +53% (water heating); hourly +15% and +14%; default 14 days at 30 min +15% and +10%; 30 days at 30 min only +2% (that part is finding 19).
@@ -105,6 +113,8 @@ The Seasonal Naive reference always looks back 48 steps: 12 hours at 15 minutes,
 - **Tests:** `test_audit_baselines.py::TestSeasonalNaiveReferenceIsYesterday::test_live_forecast_at_15_minutes`, `test_audit_baselines.py::TestSeasonalNaiveReferenceIsYesterday::test_reference_at_other_intervals`, `test_audit_baselines.py::TestSeasonalNaiveReferenceIsYesterday::test_reference_on_a_default_experiment`, `test_audit_baselines.py::TestSeasonalNaiveReferenceIsYesterday::test_reference_with_the_period_set_to_a_day_at_15_minutes`
 
 ### 8. Rows scored by the one-step leaderboard (high)
+
+**Fixed in v2.62.0.** See [benchmark and tuning](2026-12-benchmark-and-tuning.md).
 
 The one-step leaderboard scores sequence models, including the seasonal-naive baseline, on only the start of each test period and tree models on all of it, then ranks them against each other. The MAE, RMSE and rank shown are not like-for-like, and on short history the wrong model can come first.
 
@@ -183,6 +193,8 @@ For daily-reset counters, the projected end-of-today total leaves out whatever i
 
 ### 15. Issue times shared by tree and sequence backends (medium)
 
+**Fixed in v2.62.0.** See [benchmark and tuning](2026-12-benchmark-and-tuning.md).
+
 The published-forecast table, which picks the winner for non-negative sensors, scores only the forecast times that tree and sequence models happen to share. With longer history most scored forecasts are thrown away, while the table still reports the whole span as days scored.
 
 - **Measured:** For one tabular model on a 24 h horizon, adding the always-included seasonal-naive baseline cut scored forecasts from 117 to 46 at 60 days and from 118 to 42 at 90 days, still shown as 44.9 and 64.9 days with 'enough evidence'. At 30 days it was 115 to 91; at 14 days with a 48 h horizon, 43 to 3.
@@ -191,6 +203,8 @@ The published-forecast table, which picks the winner for non-negative sensors, s
 - **Tests:** `test_audit_benchmark_protocol.py::TestSharedIssueTimes::test_days_scored_counts_days_that_were_scored`, `test_audit_benchmark_protocol.py::TestSharedIssueTimes::test_issue_times_are_shared_across_backends`
 
 ### 16. Neural tuning objective and input layout (medium)
+
+**Fixed in v2.62.0.** See [benchmark and tuning](2026-12-benchmark-and-tuning.md).
 
 Tuning a neural backend never scores the forecast it would publish, and trains it on inputs without the known-future block that the benchmark and production use. It therefore picks settings by next-step error on a differently shaped model.
 
@@ -201,6 +215,8 @@ Tuning a neural backend never scores the forecast it would publish, and trains i
 
 ### 17. "Consistently better" verdict (medium)
 
+**Fixed in v2.62.0.** See [benchmark and tuning](2026-12-benchmark-and-tuning.md).
+
 When a benchmark compares its top model with your production model, it says 'consistently better, so promoting it should help' far too often. With equally good models it does this about one time in three instead of rarely, because overlapping forecasts are counted as independent evidence and the best of many models is tested as if chosen in advance.
 
 - **Measured:** In a simulation of equally good models over 23 scored days (about 30 days of history), a 24 h horizon and 200 runs per case: a fixed challenger was called different in 21% of runs, and the best of 6 was called 'better' in 32%, against a nominal 5%. With errors that vary within the day the figures were 15% and 20%. With a 3 h horizon the fixed pair fell to 8.5%.
@@ -209,6 +225,8 @@ When a benchmark compares its top model with your production model, it says 'con
 - **Tests:** `test_audit_benchmark_protocol.py::TestProductionComparison::test_best_of_twelve_equal_models`, `test_audit_benchmark_protocol.py::TestProductionComparison::test_equal_models_with_a_two_day_horizon`
 
 ### 18. ARIMA, ETS and Theta fitted on placeholders (medium)
+
+**Fixed in v2.62.0.** See [benchmark and tuning](2026-12-benchmark-and-tuning.md).
 
 AutoARIMA, AutoETS and AutoTheta are fitted on one real day followed by a day of placeholder zeros, so they forecast near or below zero. They rank far too low in every benchmark, and publish wrong forecasts if one is in production.
 
@@ -219,6 +237,8 @@ AutoARIMA, AutoETS and AutoTheta are fitted on one real day followed by a day of
 
 ### 19. Seasonal look-back one step short (medium)
 
+**Fixed in v2.62.0.** See [benchmark and tuning](2026-12-benchmark-and-tuning.md).
+
 Seasonal Naive and Daily Profile repeat the value from 47 half-hour steps ago instead of 48, so each forecast is one interval early, and two intervals early on the second day. The 'vs Seasonal Naive' reference error is slightly off in every benchmark, and either model, if in production, publishes events one interval early.
 
 - **Measured:** On four years of real household power at 30 min the wrong look-back raises the reference error by 2.5% (0.710 vs 0.693 kW) and 1.3% on the water-heating circuit; 6% on a smooth regional load, 8-18% at hourly sampling, -0.6% on a temperature.
@@ -227,6 +247,8 @@ Seasonal Naive and Daily Profile repeat the value from 47 half-hour steps ago in
 - **Tests:** `test_audit_baselines.py::TestLookBackIsOnePeriod::test_benchmark_error_is_zero`, `test_audit_baselines.py::TestLookBackIsOnePeriod::test_live_forecast_repeats_yesterday`
 
 ### 20. Stored training tail joined to the live window (medium)
+
+**Fixed in v2.62.0.** See [benchmark and tuning](2026-12-benchmark-and-tuning.md).
 
 Chronos-Bolt and Granite TTM need about 10 days of history but get the last day plus a tail saved at the previous retrain, joined as if there were no gap. Up to a day is missing at the join, so 90% of the history they see is at the wrong time of day; Seasonal Naive and Daily Profile do the same when the period is longer than 48 steps.
 
@@ -237,6 +259,8 @@ Chronos-Bolt and Granite TTM need about 10 days of history but get the last day 
 
 ### 21. Fold features rebuilt from the test fold (medium)
 
+**Fixed in v2.62.0.** See [benchmark and tuning](2026-12-benchmark-and-tuning.md).
+
 When a tree model is scored one step ahead, the previous days' readings and rolling averages that reach back before the test period are replaced by zeros, although they had been measured. This distorts the one-step leaderboard for tree models, mostly to their disadvantage and mostly with short history.
 
 - **Measured:** LightGBM one-step error as scored against the true inputs, same fitted model, 5 folds, 6 series each: at the default 14 days +15 % for temperature, +7 % for kW solar, +1 % for hot-water kWh and -2 % for spiky house load; at 30 days +1 % to +2 % for the first three.
@@ -245,6 +269,8 @@ When a tree model is scored one step ahead, the previous days' readings and roll
 - **Tests:** `test_audit_tree_models.py::TestFoldsKeepTheHistoryBeforeThem::test_lags_and_rolling_levels_are_values_the_sensor_had`, `test_audit_tree_models.py::TestFoldsKeepTheHistoryBeforeThem::test_repeating_yesterday_scores_the_day_to_day_change`
 
 ### 22. Scaled-error denominators (medium)
+
+**Fixed in v2.62.0.** See [benchmark and tuning](2026-12-benchmark-and-tuning.md).
 
 The scaled-error columns (MASE and seasonal MASE) divide by a different yardstick for tree models and for sequence models in the same test fold. Equal errors therefore show different scaled scores, mostly in the first fold of a short history.
 
@@ -255,6 +281,8 @@ The scaled-error columns (MASE and seasonal MASE) divide by a different yardstic
 
 ### 23. Tuning holdout reuses searched rows (low)
 
+**Fixed in v2.62.0.** See [benchmark and tuning](2026-12-benchmark-and-tuning.md).
+
 The 'Holdout Comparison: Default vs Tuned' figure is measured on rows the search had already scored its trials on, so the improvement it shows is not an out-of-sample result.
 
 - **Measured:** All holdout rows had been used by the search. The bias was small: over 12 LightGBM runs of 12 trials the shown improvement exceeded that of the same fits on 15 unseen later days by only about 0.3 percentage points on average (single runs -4 to +4).
@@ -263,6 +291,8 @@ The 'Holdout Comparison: Default vs Tuned' figure is measured on rows the search
 - **Tests:** `test_audit_tuning_and_parity.py::TestTuningHoldout::test_holdout_rows_are_new_to_the_search`
 
 ### 24. Untrained network in an early fold (low)
+
+**Fixed in v2.62.0.** See [benchmark and tuning](2026-12-benchmark-and-tuning.md).
 
 On short history the first test fold can leave a neural network nothing to train on. The app then scores a network with random weights and averages that score into the leaderboard.
 

@@ -515,21 +515,65 @@ def resolve_tree_loss_for_target(loss_fn: str, y, model_name: str = "tree") -> s
     return loss_fn
 
 
-def predict_sequence_with_context(model, X, window_step_index=None):
-    """Call ``model.predict_sequence``, forwarding per-window grid-step
-    indices only to backends that declare ``needs_window_step_index``.
+def history_before_windows(history, window_step_index, n_values: int):
+    """For each window, the target values on the grid directly before its
+    first row, oldest first, at most ``n_values`` of them.
+
+    ``history`` is the target on the complete regular grid the windows were
+    cut from (a Series with a DatetimeIndex); ``window_step_index`` is each
+    window's first row as ``features.grid_step_index`` numbers it. Returns
+    None when the grid cannot be placed (no DatetimeIndex, rows missing),
+    so the caller falls back to what the backend stored at fit time.
+    """
+    import pandas as pd
+    index = getattr(history, "index", None)
+    if (
+        window_step_index is None or n_values <= 0
+        or not isinstance(index, pd.DatetimeIndex) or len(index) < 2
+    ):
+        return None
+    step_ns = int((index[1] - index[0]).value)
+    if step_ns <= 0 or int((index[-1] - index[0]).value) != step_ns * (len(index) - 1):
+        return None
+    first = int(index.asi8[0] // step_ns)
+    values = np.asarray(history, dtype=np.float32)
+    out = []
+    for step in np.asarray(window_step_index, dtype=np.int64):
+        end = min(max(int(step) - first, 0), len(values))
+        out.append(values[max(0, end - int(n_values)):end])
+    return out
+
+
+def predict_sequence_with_context(model, X, window_step_index=None, history=None):
+    """Call ``model.predict_sequence`` with the context the backend declares.
 
     Every call site that builds sliding windows goes through this instead
-    of calling ``predict_sequence`` directly, so a phase-aware backend
-    (cyclenet) receives the absolute grid position of each window while
-    every other backend keeps the bare ``(X)`` signature untouched.
-    ``window_step_index`` comes from ``features.grid_step_index``; None
-    (index unavailable) degrades to the bare call and the backend's own
-    relative-phase fallback.
+    of calling ``predict_sequence`` directly, so that every other backend
+    keeps the bare ``(X)`` signature untouched.
+
+    - ``needs_window_step_index``: a phase-aware backend (cyclenet)
+      receives the absolute grid position of each window.
+      ``window_step_index`` comes from ``features.grid_step_index``; None
+      (index unavailable) degrades to the bare call and the backend's own
+      relative-phase fallback.
+    - ``history_before_window`` (v2.62.0): a backend that reads the target
+      from before its input window (one seasonal period back, a long
+      zero-shot context) receives, per window, the grid values directly
+      before it, taken from ``history``: the target on the complete grid
+      the windows were cut from. Without ``history`` the backend uses the
+      series tail it stored at fit time, which does not move with the
+      forecast origin and is only contiguous with the first window after
+      it.
     """
+    kwargs = {}
     if getattr(model, 'needs_window_step_index', False) and window_step_index is not None:
-        return model.predict_sequence(X, window_step_index=window_step_index)
-    return model.predict_sequence(X)
+        kwargs['window_step_index'] = window_step_index
+    n_before = int(getattr(model, 'history_before_window', 0) or 0)
+    if n_before > 0 and history is not None:
+        before = history_before_windows(history, window_step_index, n_before)
+        if before is not None and len(before) == len(X):
+            kwargs['history_before'] = before
+    return model.predict_sequence(X, **kwargs)
 
 
 class ForecastModel(ABC):
@@ -881,6 +925,22 @@ class ForecastModel(ABC):
         n_val = max(1, int(n_total * val_split))
         val_start = n_total - n_val
         train_end = max(0, val_start - int(gap))
+        if train_end == 0 and val_start > 0:
+            # v2.62.0: on a short history the purge can cover every window
+            # before the validation tail (16 windows and a 48-step horizon
+            # in the first benchmark fold of a 14-day history). Training
+            # then ran on no batch and the network kept its random initial
+            # weights, which the benchmark scored and averaged into the
+            # leaderboard. Without the purge the validation loss is not
+            # independent of the training windows, so early stopping is
+            # weaker; the network is at least fitted to the data it has.
+            train_end = val_start
+            logger.warning(
+                "Validation purge of %d window(s) would leave none of the "
+                "%d before the validation tail to train on; training on "
+                "all %d without the purge (short history).",
+                int(gap), val_start, val_start,
+            )
         val_mask = np.zeros(n_total, dtype=bool)
         val_mask[val_start:] = True
         train_mask = np.zeros(n_total, dtype=bool)

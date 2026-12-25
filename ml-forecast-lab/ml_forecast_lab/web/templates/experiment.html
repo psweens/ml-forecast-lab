@@ -1040,7 +1040,8 @@
                 {% if _cmp.same %}Your production model, {{ _cmp.production | model_display }}, is the best model in this table.
                 {% elif _cmp.improvement is not none %}
                     {% set _pct = "%.1f"|format((_cmp.improvement * 100)|abs) %}
-                    {% if _cmp.improvement > 0 %}{{ _cmp.top | model_display }} scored {{ _pct }}% better than your production model, {{ _cmp.production | model_display }}, over {{ _cmp.n_days }} days{% else %}{{ _cmp.top | model_display }} scored {{ _pct }}% worse than your production model, {{ _cmp.production | model_display }}, over {{ _cmp.n_days }} days{% endif %}{% if _cmp.verdict == 'better' %} — consistently, so promoting it should help.{% elif _cmp.verdict == 'worse' %} — consistently.{% else %} — within the day-to-day variation, so switching is unlikely to make a real difference.{% endif %}
+                    {% if _cmp.improvement > 0 %}{{ _cmp.top | model_display }} scored {{ _pct }}% better than your production model, {{ _cmp.production | model_display }}, over {{ _cmp.n_days }} days{% else %}{{ _cmp.top | model_display }} scored {{ _pct }}% worse than your production model, {{ _cmp.production | model_display }}, over {{ _cmp.n_days }} days{% endif %}{# v2.62.0: a result stored by an earlier version has no n_blocks; its verdict was reached on overlapping forecasts and is not repeated. #}{% if _cmp.get('n_blocks') is none %}. Run the benchmark again to see whether that difference is consistent.{% else %}{% if _cmp.verdict == 'better' %} — consistently, so promoting it should help.{% elif _cmp.verdict == 'worse' %} — consistently.{% elif _cmp.verdict == 'insufficient' %} — too few days to tell whether that is a real difference: {{ _cmp.n_blocks }} of them {% if _cmp.n_blocks == 1 %}is{% else %}are{% endif %} far enough apart for their forecasts not to overlap, and it takes {{ _cmp.min_blocks }}.{% else %} — within the day-to-day variation, so this benchmark does not show that switching would help.{% endif %}
+                    <span class="info-tip">?<span class="tip-text">A difference counts as consistent when it is larger than equally good models show by chance 19 times in 20. Forecasts issued close together are scored on the same hours, so they are not separate evidence: the judgement uses {{ _cmp.n_blocks }} of the {{ _cmp.n_days }} days, those far enough apart that their forecasts do not overlap, and needs at least {{ _cmp.min_blocks }}.{% if _cmp.n_candidates and _cmp.n_candidates > 2 %} It also allows for {{ _cmp.top | model_display }} being the best of {{ _cmp.n_candidates }} models: the best of many equally good models always looks a little better than the rest.{% endif %}</span></span>{% endif %}
                 {% endif %}
             {% endif %}
         </p>
@@ -1282,7 +1283,7 @@
 <!-- ====== TAB: Tuning ====== -->
 <div class="tab-section" id="sec-tuning" style="display:none;">
 <section class="section">
-    <h2>Hyperparameter Tuning <span class="info-tip">?<span class="tip-text">Bayesian optimisation (Optuna TPE) automatically searches for the best hyperparameters. Each trial trains the model with a single CV fold and reports a composite score that averages MAE, RMSE, and MASE — each normalised against a baseline run with the model's default parameters. A composite of 1.0 matches the default; lower is better (e.g. 0.85 means a 15% average improvement across all three metrics). For neural backends the tuning budget is capped at 40 epochs per trial (with early stopping at patience 8) — enough to rank hyperparameter sets without wasting compute. The final production retrain after "Apply" uses the model's full epoch budget. After tuning, click "Apply Tuned Params, Promote & Retrain" to save the winning params and kick off a full production retrain.</span></span></h2>
+    <h2>Hyperparameter Tuning <span class="info-tip">?<span class="tip-text">Bayesian optimisation (Optuna TPE) automatically searches for the best hyperparameters. Each trial trains the model once, on the older part of the history, and is scored on the part after it with the score this experiment picks its best model by: <b>CRPS on the published forecast</b> when the Production metric is Automatic on a cumulative or non-negative sensor (or is set to CRPS), otherwise the <b>Production metric one step ahead</b>. The trial with the lowest score is the one offered for Apply; the score is named above the results, and the trial table lists it for every trial next to the value for the default parameters. Lower is better. The most recent 20% of the history is kept out of the search and used only for the default-versus-tuned comparison; if the history is too short for that, the comparison is marked as in-sample. For neural backends the tuning budget is capped at 30 epochs per trial (with early stopping at patience 6) — enough to rank hyperparameter sets without wasting compute. The final production retrain after "Apply" uses the model's full epoch budget. After tuning, click "Apply Tuned Params, Promote & Retrain" to save the winning params and kick off a full production retrain.</span></span></h2>
 
     <!-- Controls -->
     <div style="display:flex;flex-wrap:wrap;gap:1rem;align-items:flex-end;margin-bottom:1.5rem;">
@@ -1326,7 +1327,7 @@
         <h3 style="margin:0 0 0.5rem 0;font-size:1rem;">Sweep Results <span class="info-tip">?<span class="tip-text">One row per model tuned during the latest 'Tune all enabled' run. Apply locks the model's tuned params into mlfl.yaml and promotes it to production — the same as the single-model Apply button.</span></span></h3>
         <table class="metrics-table" style="font-size:0.85rem;">
             <thead>
-                <tr><th>Model</th><th>Best composite</th><th>Default MAE</th><th>Tuned MAE</th><th>Δ MAE</th><th>Status</th><th></th></tr>
+                <tr><th>Model</th><th>Best search score <span class="info-tip">?<span class="tip-text">The score of the trial that would be applied: the lowest value of the score that model's search minimised, which is named under the number. Lower is better. Scores of different kinds cannot be compared between models.</span></span></th><th>Default MAE</th><th>Tuned MAE</th><th>Δ MAE <span class="info-tip">?<span class="tip-text">One-step MAE of the tuned parameters against the default parameters on the most recent 20% of the history, which the search did not use. Marked <b>in-sample</b> when the history was too short to keep those rows out of the search; the change shown is then optimistic.</span></span></th><th>Status</th><th></th></tr>
             </thead>
             <tbody id="tune-all-results-body"></tbody>
         </table>
@@ -1339,7 +1340,7 @@
         <div style="display:flex;justify-content:space-between;margin-bottom:0.25rem;">
             <span id="tuning-progress-label" style="color:var(--text-secondary);font-size:0.9rem;">
                 Trial {{ tuning_result.completed_trials }}/{{ tuning_result.n_trials }}
-                {% if tuning_result.best_score is not none %} · Best composite: {{ "%.4f"|format(tuning_result.best_score) }}{% endif %}
+                {% if tuning_result.best_score is not none %} · Best {{ tuning_result.objective_label or 'score' }}: {{ "%.4f"|format(tuning_result.best_score) }}{% endif %}
             </span>
             <span style="color:var(--accent-secondary);font-weight:600;font-size:0.9rem;">
                 {{ ((tuning_result.completed_trials / tuning_result.n_trials * 100) | int) if tuning_result.n_trials > 0 else 0 }}%
@@ -1362,13 +1363,27 @@
         {% set defaults = param_defaults.get(tuning_result.model_name, {}) %}
         <div style="margin-bottom:1rem;padding:0.75rem 1rem;background:rgba(46,204,113,0.1);border:1px solid rgba(46,204,113,0.25);border-radius:0.5rem;">
             <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.5rem;flex-wrap:wrap;gap:0.5rem;">
-                <span style="color:var(--success);font-weight:600;">Best — Trial #{{ tuning_result.best_trial_id }}, composite {{ "%.4f"|format(tuning_result.best_score) }}</span>
+                <span style="color:var(--success);font-weight:600;">Best — Trial #{{ tuning_result.best_trial_id }}{% if tuning_result.best_score is not none %}, {{ tuning_result.objective_label or 'score' }} {{ "%.4f"|format(tuning_result.best_score) }}{% endif %}</span>
                 <button class="btn btn-success" style="padding:0.4rem 1rem;font-size:0.85rem;"
                         onclick="applyTuning('{{ experiment.name }}', this)"
                         title="Save tuned params to mlfl.yaml, promote {{ tuning_result.model_name | model_display }} to production, and start a fresh retrain so the live forecast picks up the new params immediately.">
                     Apply Tuned Params, Promote &amp; Retrain
                 </button>
             </div>
+            {# v2.62.0: which trial is applied, and on what basis. #}
+            <p id="tuning-basis" style="margin:0 0 0.4rem 0;color:var(--text-secondary);font-size:0.82rem;">
+                Trial #{{ tuning_result.best_trial_id }} has the lowest <strong style="color:var(--text-primary);">{{ tuning_result.objective_label or 'search score' }}</strong>
+                of the {{ tuning_result.trials | length }} trials — the score the search minimised.
+                {% if tuning_result.default_objective is not none and tuning_result.best_score is not none %}
+                Default parameters scored {{ "%.4f"|format(tuning_result.default_objective) }} on the same data.
+                {% if tuning_result.best_score >= tuning_result.default_objective %}
+                <span style="color:var(--warning, #f39c12);font-weight:600;">No trial beat the default parameters, so applying these values is not expected to help.</span>
+                {% endif %}
+                {% endif %}
+                {% if tuning_result.objective_fallback %}
+                The history is too short to score the published forecast, so the search used this one-step score instead.
+                {% endif %}
+            </p>
             <p style="margin:0 0 0.4rem 0;color:var(--text-secondary);font-size:0.82rem;">
                 Clicking the button above writes the tuned params to <code style="color:var(--text-muted);">mlfl.yaml</code>,
                 marks <strong style="color:var(--text-primary);">{{ tuning_result.model_name | model_display }}</strong> as the production
@@ -1398,7 +1413,7 @@
         {% if tuning_result.holdout_timestamps and tuning_result.holdout_tuned %}
         <div style="margin-bottom:1.5rem;">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.5rem;">
-                <h3 style="margin:0;">Holdout Comparison: Default vs Tuned</h3>
+                <h3 style="margin:0;">{% if tuning_result.comparison_scope == 'in_sample' %}In-sample Comparison: Default vs Tuned{% else %}Holdout Comparison: Default vs Tuned{% endif %}</h3>
                 <div style="display:flex;align-items:center;gap:0.5rem;">
                     <span style="color:var(--text-secondary);font-size:0.85rem;">Interval</span>
                     <label style="position:relative;display:inline-block;width:44px;height:24px;cursor:pointer;">
@@ -1414,7 +1429,7 @@
             {% set _tuned_mae = tuning_result.tuned_mae if tuning_result.tuned_mae is not none else (best_trial.mae if best_trial else none) %}
             {% if tuning_result.default_mae is not none and _tuned_mae is not none %}
             <p style="color:var(--text-secondary);font-size:0.9rem;margin-bottom:0.5rem;">
-                MAE: <span style="color:var(--text-muted);">{{ "%.4f"|format(tuning_result.default_mae) }} (default)</span>
+                MAE, one step ahead: <span style="color:var(--text-muted);">{{ "%.4f"|format(tuning_result.default_mae) }} (default)</span>
                 → <span style="color:var(--accent-secondary);font-weight:600;">{{ "%.4f"|format(_tuned_mae) }} (tuned)</span>
                 {% set imp = ((tuning_result.default_mae - _tuned_mae) / tuning_result.default_mae * 100) if tuning_result.default_mae > 0 else 0 %}
                 <span style="color:{% if imp > 0 %}var(--success){% else %}var(--error){% endif %};font-weight:600;">
@@ -1422,6 +1437,18 @@
                 </span>
             </p>
             {% endif %}
+            {# v2.62.0: say what the comparison rows are. #}
+            <p id="tuning-comparison-scope" style="color:var(--text-secondary);font-size:0.82rem;margin-bottom:0.5rem;">
+                {% if tuning_result.comparison_scope == 'in_sample' %}
+                <span style="color:var(--warning, #f39c12);font-weight:600;">In-sample:</span>
+                the history is too short to keep data out of the search, so the trials were also scored on these rows. The tuned values were chosen partly because they did well here; expect a smaller improvement on new data.
+                {% else %}
+                Measured on the most recent 20% of the history, which the search did not use{% if tuning_result.search_end %} (it used the data up to {{ tuning_result.search_end[:16] | replace('T', ' ') }}){% endif %}.
+                {% endif %}
+                {% if tuning_result.objective_label and not (tuning_result.objective_basis == 'one_step' and tuning_result.objective_metric == 'mae') %}
+                The search minimised {{ tuning_result.objective_label }}; this chart and its MAE compare forecasts one step ahead, so the two can point in different directions.
+                {% endif %}
+            </p>
             <div id="tuning-holdout-chart" style="min-height:400px;"></div>
         </div>
         {% endif %}
@@ -1434,6 +1461,7 @@
                     <thead>
                         <tr>
                             <th>#</th>
+                            <th>Search score <span class="info-tip">?<span class="tip-text">{{ tuning_result.objective_label or 'The score the search minimised' }} — the value the search minimised for each trial. The highlighted trial has the lowest and is the one Apply uses. A dash means the trial could not be scored. MAE, RMSE and MASE are one-step errors on the same data, shown for context.</span></span></th>
                             <th>MAE</th>
                             <th>RMSE</th>
                             <th>MASE</th>
@@ -1442,10 +1470,21 @@
                         </tr>
                     </thead>
                     <tbody>
-                        {% for trial in tuning_result.trials | sort(attribute='mae') %}
+                        {# v2.62.0: ordered by the score the search minimised, unscored trials last. #}
+                        {% set _scored_trials = tuning_result.trials | selectattr('objective', 'number') | sort(attribute='objective') | list %}
+                        {% set _unscored_trials = tuning_result.trials | rejectattr('objective', 'number') | list %}
+                        {% if tuning_result.default_objective is not none %}
+                        <tr style="color:var(--text-secondary);">
+                            <td>default</td>
+                            <td>{{ "%.4f"|format(tuning_result.default_objective) }}</td>
+                            <td colspan="5" style="font-size:0.85rem;">Default parameters, on the same data and the same score</td>
+                        </tr>
+                        {% endif %}
+                        {% for trial in _scored_trials + _unscored_trials %}
                         <tr class="{% if trial.trial_id == tuning_result.best_trial_id %}best-model{% endif %}{% if trial.status == 'failed' %} opacity-50{% endif %}">
                             <td>{{ trial.trial_id }}</td>
-                            <td><span class="metric-value">{{ "%.4f"|format(trial.mae) if trial.mae < 1e6 else '—' }}</span></td>
+                            <td><span class="metric-value">{{ "%.4f"|format(trial.objective) if trial.objective is number else '—' }}</span></td>
+                            <td>{{ "%.4f"|format(trial.mae) if trial.mae < 1e6 else '—' }}</td>
                             <td>{{ "%.4f"|format(trial.rmse) if trial.rmse < 1e6 else '—' }}</td>
                             <td>{{ "%.3f"|format(trial.mase) if trial.mase < 1e6 else '—' }}</td>
                             <td style="color:var(--text-secondary);font-size:0.85rem;">{{ "%.0f"|format(trial.duration_seconds) }}s</td>
@@ -6526,10 +6565,12 @@ window.showTab = function(el) {
             }
             tr.innerHTML =
                 '<td class="model-name">' + r.model_name + '</td>'
-                + '<td>' + (typeof r.best_score === 'number' ? r.best_score.toFixed(4) : '—') + '</td>'
+                + '<td>' + (typeof r.best_score === 'number' ? r.best_score.toFixed(4) : '—')
+                  + (r.objective_label ? '<div style="color:var(--text-secondary);font-size:0.75rem;">' + r.objective_label + '</div>' : '') + '</td>'
                 + '<td>' + (typeof r.default_mae === 'number' ? r.default_mae.toFixed(4) : '—') + '</td>'
                 + '<td>' + (typeof r.tuned_mae === 'number' ? r.tuned_mae.toFixed(4) : '—') + '</td>'
-                + '<td>' + deltaCell + '</td>'
+                + '<td>' + deltaCell
+                  + (r.comparison_scope === 'in_sample' && deltaCell !== '—' ? ' <span style="color:var(--text-secondary);font-size:0.75rem;">in-sample</span>' : '') + '</td>'
                 + '<td><span class="status-badge status-' + status + '">' + status + '</span></td>'
                 + '<td>'
                   + (status === 'completed'
