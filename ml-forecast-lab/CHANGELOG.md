@@ -24,7 +24,8 @@
   already saves for another experiment, kept the shorter history and added
   a day each day.
 - The app now fetches the missing days from Home Assistant's recorder once,
-  as far back as the recorder still has them.
+  as far back as the recorder still has them. If Home Assistant can't
+  return them, the app tries again on the next run.
 - [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-robustness-gaps.md)
 
 **A daily total that stops updating is no longer read as zero use.**
@@ -37,10 +38,14 @@
   whose sensor normally changes every hour of the day, such as inverter and
   whole-house meter totals.
 - The time from the sensor's last change until it updates again is now left
-  out of training, the cumulative forecast starts from 0, and the log says
-  the sensor has probably stopped reporting.
+  out of training, the forecast still starts from the current time, the
+  cumulative forecast starts from 0, and the log says the sensor has
+  probably stopped reporting.
 - Sensors that change only when something is in use, such as hot-water,
   boiler and EV charger meters, work as before.
+- A total that changes nearly every hour but shows its reset only with the
+  day's first use, such as grid import with a home battery, can have its
+  quiet nights left out of training as well. The log names each one.
 - [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-robustness-gaps.md)
 
 **Forecasts start from the current time even when the latest readings are missing.**
@@ -48,10 +53,12 @@
 - When an experiment's newest readings couldn't be used, the forecast
   started at the last usable reading, hours or days in the past, and stayed
   there until new readings arrived.
-- This affected a daily total that had stopped updating, and experiments
-  with `on_missing: drop` whose subtracted sensor had stopped reporting.
+- This affected experiments with `on_missing: drop` whose subtracted sensor
+  had stopped reporting.
 - The forecast now starts from the current time. The missing stretch is
   filled with estimates for the forecast only, never for training.
+- If none of the recent readings can be used, the forecast still starts
+  from the last usable one, and the log says so.
 - [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-robustness-gaps.md)
 
 **Stop Training stops the run you meant to stop.**
@@ -60,10 +67,12 @@
   Training** stopped that instead, and the benchmark you had started then
   ran anyway. If a scheduled benchmark started while the experiment was
   waiting in the queue, it only took it out of the queue.
-- **Stop Training** now stops all of that experiment's training, running or
-  waiting to start: benchmarks, retrains (scheduled or from a button),
-  tuning and covariate analysis. Clicking **Queued (#n)** still only takes
-  it out of the queue.
+- **Stop Training**, shown while a benchmark of the experiment is running,
+  now stops all of that experiment's training at once: the benchmark, any
+  retrain (scheduled or from a button), tuning, covariate analysis, and a
+  scheduled retrain still waiting in the queue, which then runs at its next
+  scheduled time.
+- Clicking **Queued (#n)** still only takes the experiment out of the queue.
 - A retrain stopped this way keeps the previous model, so forecasts carry on.
 - [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-robustness-gaps.md)
 

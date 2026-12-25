@@ -6,18 +6,22 @@ sensors subtracted, a hot-water demand experiment and a solar experiment),
 and all three were still present in v2.62.0. An independent review of the
 first cut found 19 problems, several of them real defects in the first cut
 itself (a forecast published from midnight while a counter was stuck,
-healthy counters judged stuck, a cancelled retrain leaving no model); the
-design below is the reviewed one, and section 4 records the one change the
-review led to outside the three gaps.
+healthy counters judged stuck, a cancelled retrain leaving no model). A
+second review of the fixed tree found more, mostly in code the first round added; the
+fixes for both are folded into the sections below. Section 4 records the one
+change the reviews led to outside the three gaps.
 
 Pinning tests (unit suite unless noted):
 
 ```bash
 cd ml-forecast-lab/
 python -m pytest tests/unit/test_load_subtract_history_cache.py \
+                 tests/unit/test_history_cache_window_start.py \
                  tests/unit/test_stuck_daily_counter.py \
                  tests/unit/test_stuck_daily_counter_review.py \
+                 tests/unit/test_stuck_daily_counter_final_review.py \
                  tests/unit/test_forecast_anchor_unmeasured_tail.py \
+                 tests/unit/test_forecast_anchor_review.py \
                  tests/unit/test_stop_training_all_jobs.py -v
 python -m pytest tests/smoke/test_benchmark_dispatch.py -v   # web stack only
 ```
@@ -75,8 +79,34 @@ training was.
   fetching the full window once to backfill") and records it with
   `note_window_fetched`. Both roles share the per-table `_backfill_horizon`,
   so they agree. When HA has nothing older the frame is bit-identical to a
-  delta fetch (pinned). Cost: one full-window request per target table per
-  process start while its cache is shorter than its window.
+  delta fetch (pinned). Coverage is judged on the whole cached table, rows
+  before the window start included: the table covers the window when its
+  oldest row is at or before the start, with one interval of slack. Judged on
+  the oldest in-window row instead, a target that reports only on change and
+  was quiet at its window start (a solar counter at night) was fetched whole
+  after every restart, and that frame gained HA's start-state row (187
+  against 181 rows in the review's case). Cost: one full-window request per
+  target table per process start while its cache is shorter than its window.
+- An HA error on that backfill (not on a cold fetch) logs one WARNING
+  ("Backfill of … failed (…); using the N cached records and fetching only
+  newer ones. The full window is tried again on the next fetch.") and falls
+  back to the delta from the newest cached row; a failure of that delta
+  raises, as any target fetch failure does. The horizon is not recorded, so
+  the next fetch retries. The next fetch was chosen over the next restart
+  because rows the recorder purges meanwhile are lost for good.
+- Window-start state (outcome path only). HA stamps a sensor's state at the
+  request start, and the app's request omits `skip_initial_state`, so a
+  full-window fetch opens with the state the sensor held then. A delta fetch
+  serves the window from cache, which has no such row: a subtracted sensor
+  that last changed before the window start (an idle EV charger, a steady heat
+  pump) opened every delta fetch with a leading gap (7 of 192 rows dropped
+  with `drop`, the run aborted with `error`, a steady 3 kW load left gross
+  with `zero`). When the cached in-window rows start after the window start,
+  `fetch_entity_history` now places the newest cached row before the start at
+  the start (not stored). A delta fetch then gives the series a full-window
+  fetch gives, bit-identical to v2.62.0's full-window subtract fetch, first
+  bin included. The same row makes the table count as reaching the start in
+  the backfill check. The covariate path is unchanged (pinned).
 - `_retention_tables_for_experiment` lists each `load_subtract` entity's bare
   table, so `_retention_days_for_table` keeps it for the largest `max_age` of
   any experiment referencing the entity in any role.
@@ -103,8 +133,11 @@ training was.
   counts as incomplete. The covariate path makes no state read.
 - Replay: the new calls are `HistoryDB.get_history/store_history/cleanup`,
   `HA.get_history` and `HA.get_state`, which the recorders already handle, and
-  replay's shadow app wires a `CovariateResolver` to the recording DB. Pinned
-  by strict frame- and forecast-stage round trips.
+  replay's shadow app wires a `CovariateResolver` to the recording DB. The
+  capture's `RecordingHistoryDB` keeps the newest row below its one-day
+  history floor, so a capture judges coverage and the start state as
+  production does (older bundles: see the replay note's table). Pinned by
+  strict frame- and forecast-stage round trips.
 
 No model-cache schema bump: feature construction is unchanged; only more
 history becomes available. History the recorder has already purged cannot be
@@ -118,6 +151,19 @@ recovered, so an existing experiment's window grows back by a day per day.
 - An entity removed or excluded only recently, while the recorder still
   holds its rows, is not caught by the live-state check until those rows are
   purged.
+- While HA keeps failing the long backfill request, every target fetch pays
+  for it (up to 3 attempts of 180 s) before falling back. The covariate path
+  has always behaved this way, and a `load_subtract` sensor in v2.62.0 made a
+  full-window request on every fetch; a cool-down would bound it.
+- With `max_age` equal to `days_history`, each fetch's prune deletes the rows
+  before the window start, so the window-start row is gone: a subtracted
+  sensor quiet since before the window opens with a leading gap on delta
+  fetches, and a target quiet at its window start backfills once per process
+  start. DOCS.md now asks for `max_age` larger than `days_history`.
+- Coverage ignores a cache hole spanning the window start (the app was
+  offline). A subtracted sensor's series then carries its last state before
+  the hole across it, as the resample's forward fill already does for a hole
+  inside the window.
 
 ---
 
@@ -180,19 +226,24 @@ configured `timezone`. A change is a reading that differs from the one before
    counter 0.17; the night-boost counter 0.21; EV charging 00:30–04:30 about
    0.2; a counter that changes only in daylight about 0.58; a total that does
    not move 01:00–05:00 0.83 (not judged).
-2. **Punctuality** (unchanged). For each local midnight M after the first
-   reading (DST-safe: a midnight that does not exist is the first instant of
-   that date, an ambiguous one the earlier), v0 is the last reading before M,
-   skipped when |v0| ≤ 1e-9 (holding 0 is the idle case the guard was written
-   for), and change(M) the first reading at or after M that differs from v0. A
-   midnight is on time when the change came within
-   `DAILY_RESET_ON_TIME_MINUTES` (60) or one grid interval, if longer. Late
-   midnights ending at the same change are one outage and count once. The
-   counter is punctual when at least 3 midnights are judged and
-   `DAILY_RESET_ON_TIME_SHARE` (80%) of them are on time; `latency` is the
-   latest on-time delay.
-3. A midnight is **missed** when there is no change by M + latency + one
-   interval. Its span starts at the first reading of the run holding v0 (the
+2. **Punctuality.** For each local midnight M after the first reading
+   (DST-safe: a midnight that does not exist is the first instant of that
+   date, an ambiguous one the earlier), v0 is the last reading before M and
+   change(M) the first reading at or after M that differs from v0. Let L be
+   `DAILY_RESET_ON_TIME_MINUTES` (60) or one grid interval, if longer. M is
+   judged only when the counter changed within L before M: a counter already
+   quiet then was in an outage or idle, which says nothing about how it
+   reports its reset (judged on every midnight, three overnight outages in 14
+   days switched the check off for a counter that was stuck right then). A
+   judged M is on time when change(M) came within L. A v0 of about zero
+   (|v0| ≤ 1e-9) is skipped, since holding 0 is the idle case the guard was
+   written for, unless the counter dropped to it within L before M: that is
+   M's reset recorded early (a device clock a few minutes fast), counted as
+   judged and on time with a delay of 0. The counter is punctual when at
+   least 3 midnights are judged and `DAILY_RESET_ON_TIME_SHARE` (80%) of them
+   are on time; `latency` is the latest on-time delay.
+3. A midnight is **missed** (any midnight with a nonzero v0, judged or not)
+   when there is no change by M + latency + one interval. Its span starts at the first reading of the run holding v0 (the
    counter's last change, often hours before midnight) and runs to the
    change, or stays open when there is none yet, `now` is past the deadline
    and the live state (when read) still equals v0. A live state that differs
@@ -228,7 +279,8 @@ overstated it (23.7: the recovery reading still held the subtracted EV's 7
 kWh). The seed is therefore the same subtraction run on the series before
 masking, where the deficit carry nets the subtracted use out of the recovery
 reading; while the span is still open both give the same figure. Labels and
-the net-actuals table keep the masked series.
+the net-actuals table keep the masked series. The seed-only subtraction runs
+with `quiet=True`, so the fetch logs only the real subtraction's lines.
 
 Experiments whose counter fails either condition, and those with no missed
 midnight, produce bit-identical frames (pinned). The detector is O(rows)
@@ -247,6 +299,27 @@ bump, since features are built the same way.
   a masked stretch (never overcounts it).
 - The timezone setting decides only which midnight's deadline recognises a
   stall, not where its span starts.
+- A use-driven total that changes in nearly every hour but reports its reset
+  with the day's first use (grid import with a home battery, some heat pumps)
+  passes both gates, so each idle stretch across midnight is masked and warned
+  about, up to the activity limit (about 6 such nights in 14 days). In the
+  review's battery case, fetched at 01:30 after a sunny day, 64 of 672 labels
+  are NaN (the open stretch and one earlier one), and the `_cumulative` seed of
+  0 happens to be right. Judging punctuality only on active midnights widened
+  this: before, 3 or more such nights switched the check off. A candidate
+  gate, not built: count a late midnight as evidence of a lazy reset when its
+  recovery reading is a fresh reset of about one increment.
+- In a window of about 7 days, an outage that begins in the hour before one
+  midnight and ends in the hour after a later one leaves 3 of 4 judged
+  midnights on time, so the check is off (pinned in
+  `test_a_long_outage_in_a_seven_day_window`).
+- The `load_subtract` seed from the unmasked series is right only when the
+  recovery reading carries the day's count so far. If the parent's device
+  restarts from a small value while a subtracted sensor kept reporting, the
+  subtracted use during the stall becomes a deficit that eats the use recorded
+  after the recovery: seed 0.000 against a true 16.8 in the pinning scenario
+  (v2.62.0 also gives 0.0). A fix, if wanted: seed with the larger of the
+  unmasked figure and today's measured net bins.
 - Scoring is not covered (follow-up). Experiments without `load_subtract`
   score accuracy, the conformal bands and the comparison against the raw
   counter table, where `HistoryDB._materialise_actuals_increments` scores a
@@ -335,6 +408,19 @@ Review of the first cut found three more ways to the same end:
   dequeues when it is just queued (the card then shows **Queued (#n)**, and
   that click means "take it out of the queue"). It dequeues before awaiting
   the callback, so the queue processor cannot start the entry meanwhile.
+- Stop also removes the experiment's entries still on `_retrain_queue`, for
+  every mode (`_drop_queued_retrains`). The helper is synchronous and runs
+  before the first await, so the consumer cannot take an entry once the
+  cancels release the lock; the other entries keep their order and each
+  removed one gets one `task_done`. `_next_retrain_per_exp` is not reset, so
+  that retrain period is skipped, as for a cancelled running retrain; the log
+  line names it "queued scheduled retrain". Found by the second review: for a
+  lab experiment the queued entry was a whole benchmark of the experiment just
+  stopped, which set the running flag and showed **Stop Training** again.
+- Tuning's baseline fit has run in the executor since v2.62.0, and the run's
+  cancel event is created before it, so Stop is answered during the baseline
+  and stops its thread at the next epoch or fold check (pinned in
+  `TestExecutorThread`).
 - `_benchmark_trigger`'s `finally` pops `_running_tasks[name]`. It cannot
   remove another job's entry: the consumer registers its task only while
   holding the lock, and the trigger holds the lock through its `finally`. It
@@ -342,9 +428,17 @@ Review of the first cut found three more ways to the same end:
 
 ### Left as it was
 
-- A scheduled retrain still on `_retrain_queue` (not yet taken by the
-  consumer) is not cancelled: the user cannot see it from the card, and
-  dropping it would skip a whole retrain period.
+- The card shows **Stop Training** only while the experiment is in
+  `appstate.running_benchmarks`: a Run Benchmark, Run All or Run Pipeline
+  entry taken off the training queue (set before it waits for the lock), or
+  any benchmark once it runs, a lab experiment's scheduled retrain included.
+  A lone tuning run, Tune all, covariate analysis, Retrain (and the routes
+  that retrain) or a production experiment's scheduled retrain have no stop
+  control; `POST /experiment/{name}/stop-training` does stop them, but nothing
+  in the UI sends it without the button. The work in `_run_tuning` before the
+  baseline fit (fetch, preprocessing, frame and window construction) still
+  runs on the event-loop thread (about 0.12 s in the 480-row stub test, not
+  measured on a Pi).
 - The scheduler can still queue X's scheduled lab benchmark behind X's UI
   benchmark; without a Stop, it runs afterwards as before.
 
@@ -367,19 +461,58 @@ the fresh grid whenever the fresh frame was used and the grid runs past the
 last supervised row, and otherwise `combined.index[-1]` unchanged (a grid
 that ends at a labelled row, so gap-free experiments are bit-identical, and
 the cached-frame fallback after a failed fetch). Across the unlabelled tail
-the tree lag buffer is seeded with `_seed_lag_buffer` (causally imputed and
-flagged, so the first forecast rows carry `y_missing` = 1), the neural window
-is built from the fresh window frame up to the same anchor, and held covariate
+the tree lag buffer is seeded with `_seed_lag_buffer`, the neural window is
+built from the fresh window frame up to the same anchor, and held covariate
 values and indicators are read from the window frame's row at the grid end.
-`_seed_lag_buffer` gained one case reachable only with the new anchor: a
-buffer with no observation at all (a stall longer than two days and one
-interval at 30 minutes) is imputed from the whole prior grid instead of being
-filled with 0. Forecast-log leads now start at 0 and each band step uses its
+
+- **Lag buffer.** Any gap in the buffer (97 slots at 30 minutes) is imputed
+  from the whole prior grid, the expanding median of strictly prior measured
+  labels; a fully measured buffer is returned as read. A trailing tail is
+  therefore one constant, whatever its length, and the neural window frame
+  reads the same value. The first cut imputed within the buffer only (1085.2,
+  962.0 and 1239.2 for 60-, 80- and 96-bin tails on a house-load sine with
+  grid median 1200, then 1200 from 97). In-history gaps inside the buffer now
+  equal what training imputed the lag columns with (80 of 80 cells against 0
+  of 80), so inputs move toward training and no schema bump is needed;
+  gap-free runs and outages older than the buffer are unchanged. Not exact
+  with the solar clear-sky gate (training lags are 0 at night), but closer.
+- **Covariate indicators on the tail.** `resolve_missingness` writes a window
+  frame mask only for indicators whose covariate had an imputed cell on a
+  supervised row, so a covariate that stopped with the labels was held at its
+  imputed value with flag 0. `main._flag_imputed_tail_covariates` sets each
+  pinned indicator to 1 on the rows after the last supervised row where its
+  covariate was NaN in the fresh grid (tree held value 19.556 now flagged on
+  all 8 steps; neural window 9 of 9 imputed cells flagged, was 0). It is
+  inference only and bit-identical when the grid ends at a labelled row or the
+  tail's covariates were measured.
+- **Empty fresh frame.** When every measured label of the fresh window lies in
+  its warm-up (a subtracted sensor gone for most of the window under `drop`),
+  the tick raises `ValueError('no supervised rows in the fresh window …')`
+  before anything the fresh path sets, and falls back to the cached frame
+  (WARNING "Fresh data fetch failed, using cached data: …"), anchored on its
+  last supervised row. The first cut raised an IndexError after marking the
+  fresh frame used, so it anchored at the fresh grid end on fresh lags. After
+  a restart, with no frame in memory, the tick skips with `no_frame`.
+- **`y_missing` on the tail.** The tail is flagged only when the model was
+  fitted with `y_missing`. The usual order, a model fitted while the sensor
+  was healthy and then a stall, has no `y_missing`, so both backends read the
+  tail unflagged and each tick logs "Missingness indicators ['y_missing'] were
+  measured but are not in the trained model's feature set …" until the next
+  retrain (up to about 48 lines with the defaults). A retrain during a trailing
+  stall pins `y_missing` and the warning stops, but its training has the
+  column constant 0 (no surviving row's lags reach a trailing stall; every
+  neural window whose past holds the tail is dropped), so the flag has no
+  learned effect. The warning predates this release for `drop` experiments.
+
+Forecast-log leads now start at 0 and each band step uses its
 own lead bucket. No new I/O, so replay stays strict; inference-only, so no
 model-cache schema bump.
 
 Limits: when the unlabelled stretch is longer than a neural model's past
 window, its whole target context is estimated (and unflagged if the model was
-trained with no label gaps); when HA's live state cannot be read, the
+trained with no label gaps); a binary target's lags are hold-forward imputed
+in training but median-imputed by the lag buffer and the window frame (as
+before this release); in the empty-fresh-frame fallback the forecast starts at
+the cached frame's last row, possibly days in the past; when HA's live state cannot be read, the
 carry-forward guard does not run, the grid ends at the recorder's last row,
 and the forecast starts there, as before.
