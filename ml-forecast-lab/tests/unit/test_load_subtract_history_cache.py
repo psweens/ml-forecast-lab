@@ -1,4 +1,4 @@
-"""v2.61.0: ``load_subtract`` sensors' history is cached like the target's.
+"""v2.63.0: ``load_subtract`` sensors' history is cached like the target's.
 
 Each subtracted sensor's whole ``days_history`` window was fetched from Home
 Assistant on every run and never kept, while the target and every covariate
@@ -333,7 +333,7 @@ class TestReplay:
 
 
 # --------------------------------------------------------------------- #
-# Review of the cache (v2.61.0): the bare entity table is now shared by
+# Review of the cache (v2.63.0): the bare entity table is now shared by
 # the target and load_subtract, an empty answer with a warm cache, and
 # on_missing: error with only cached rows.
 

@@ -1,4 +1,4 @@
-"""v2.61.0: a forecast whose newest labels are unmeasured starts now, not in the past.
+"""v2.63.0: a forecast whose newest labels are unmeasured starts now, not in the past.
 
 The cached forecast tick and production inference anchored the forecast at
 the last supervised row (``last_ts = combined.index[-1]``). A row whose
@@ -6,7 +6,7 @@ label is unmeasured is not a supervised row, so when the newest rows of the
 fresh grid have no label the forecast started at the last one that had:
 
 - a ``reset_daily`` counter that stopped reporting is masked from local
-  midnight (v2.61.0), so every forecast published while it was stuck started
+  midnight (v2.63.0), so every forecast published while it was stuck started
   at that midnight, hours or days in the past, and did not move;
 - a ``load_subtract`` sensor that stopped under ``on_missing: drop`` leaves
   every row since unmeasured, with the same effect.
@@ -301,7 +301,7 @@ def _assert_starts_now(ds_future):
 
 
 def _legacy_anchor(combined, *args, **kwargs):
-    """The pre-v2.61.0 anchor: the last supervised row."""
+    """The pre-v2.63.0 anchor: the last supervised row."""
     return combined.index[-1], combined
 
 

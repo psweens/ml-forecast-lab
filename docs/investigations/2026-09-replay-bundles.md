@@ -96,7 +96,7 @@ iteration, where only the target `get_history` path was strict.
 
 **One shadow app per stage, one call log per stage.** A second
 `_fetch_and_preprocess` on the same app diverges. The covariate resolver's
-`_backfill_horizon` state (since v2.61.0 also kept for the target's and the
+`_backfill_horizon` state (since v2.63.0 also kept for the target's and the
 `load_subtract` sensors' entity tables), together with the suppressed cache
 writes, turns the second fetch into a delta fetch.
 

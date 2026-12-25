@@ -121,7 +121,7 @@ class CovariateResolver:
         self.retention_provider = retention_provider
         # Per table, the oldest window start already requested from HA in
         # this process. See the backfill note in `_fetch_raw_history`.
-        # v2.61.0: the target fetch keeps its bare entity table here too
+        # v2.63.0: the target fetch keeps its bare entity table here too
         # (`window_needs_backfill` / `note_window_fetched`).
         self._backfill_horizon: dict = {}
         logger.info(f"CovariateResolver initialised with {len(self.covariate_configs)} covariates")
@@ -392,7 +392,7 @@ class CovariateResolver:
         already asked HA for a window reaching that far. See the backfill
         note in ``_fetch_raw_history``.
 
-        v2.61.0: public so the target fetch in
+        v2.63.0: public so the target fetch in
         ``main._fetch_and_preprocess`` shares this per-table bookkeeping.
         The bare entity table is written by the target and by
         ``load_subtract``, and a role that reads it after another role
@@ -431,7 +431,7 @@ class CovariateResolver:
         """Raw ``[ds, value]`` state history of ``entity_id`` in
         ``[start, end]``, cached in ``table``.
 
-        v2.61.0: the covariate cache (cache-then-delta fetch, one-time
+        v2.63.0: the covariate cache (cache-then-delta fetch, one-time
         backfill of a widened window, shared retention, worker-thread DB
         calls) for callers that cache an entity under a table of their
         own — ``load_subtract`` sensors, in the bare entity table the
@@ -468,7 +468,7 @@ class CovariateResolver:
         """Why HA's empty answer for a cached entity is not a quiet sensor,
         or None when it is.
 
-        v2.61.0: the history request asks for the state at its start time
+        v2.63.0: the history request asks for the state at its start time
         (no ``skip_initial_state``), but HA's recorder can only return a
         row it still holds, and its purge keeps no last state per entity.
         So an empty answer comes from a sensor that has not changed within
@@ -553,7 +553,7 @@ class CovariateResolver:
         that would block the event loop once per covariate per cycle
         (the same audit F9 reasoning the target path carries).
 
-        v2.61.0, for ``fetch_entity_history``: ``table`` replaces the
+        v2.63.0, for ``fetch_entity_history``: ``table`` replaces the
         ``cov_`` cache table; ``outcome``, when given, gets ``complete`` —
         False when only the cached rows were served, because HA failed or
         because HA returned nothing and the live state says the entity is
@@ -606,7 +606,7 @@ class CovariateResolver:
         # re-fetch its whole window every single cycle.
         # `_covariate_window_is_covered` allows one resample interval of
         # slack, since the oldest cached row rarely lands exactly on
-        # `start`. v2.61.0: the check and the bookkeeping are
+        # `start`. v2.63.0: the check and the bookkeeping are
         # `window_needs_backfill` / `note_window_fetched`, shared with the
         # target fetch.
         needs_backfill = self.window_needs_backfill(
@@ -663,7 +663,7 @@ class CovariateResolver:
             and new_df["ds"].dt.tz is not None
         ):
             new_df["ds"] = new_df["ds"].dt.tz_localize(None)
-        # v2.61.0: with a warm cache an empty answer is either a quiet
+        # v2.63.0: with a warm cache an empty answer is either a quiet
         # sensor or a gone one; only the outcome path tells them apart, so
         # a covariate's requests are unchanged.
         if outcome is not None and len(cached) > 0 and new_df.empty:

@@ -1,4 +1,4 @@
-"""v2.61.0: a daily total that stops updating is not read as zero use.
+"""v2.63.0: a daily total that stops updating is not read as zero use.
 
 When a ``source_is_cumulative`` + ``reset_daily`` target's recorder went
 quiet, the fetch path carried its live reading forward to now. Carried past
@@ -13,7 +13,7 @@ Refusing every carry across midnight would be wrong too: some healthy
 counters report their reset only with the day's first use, hours after
 midnight. ``preprocessing.find_stuck_daily_counter`` therefore first judges,
 from the counter's own history, whether it changes throughout the day (the
-median share of local clock hours holding a change, v2.61.0 review) and
+median share of local clock hours holding a change, v2.63.0 review) and
 normally soon after midnight. Only then is a midnight it did not change after
 (by its usual latency plus one interval) treated as an outage: the bins after
 the one holding its last change, up to and including the bin of the reading
@@ -104,7 +104,7 @@ def _lazy(days, end_date, tz=LONDON):
 
 class TestDetector:
     def test_two_day_stall_is_one_span_to_the_recovery(self):
-        """v2.61.0 review: the span starts at the counter's last change
+        """v2.63.0 review: the span starts at the counter's last change
         (13 Oct 22:57 UTC), no longer at the first missed midnight."""
         # Last readings 13 Oct ~23:57 local; nothing until 16 Oct 00:02.
         start, now = pd.Timestamp("2026-10-01 00:00"), pd.Timestamp("2026-10-16 12:00")
@@ -119,7 +119,7 @@ class TestDetector:
         assert r.open_since is None
 
     def test_stuck_now_is_an_open_span(self):
-        """v2.61.0 review: ``open_since`` is when the counter last changed
+        """v2.63.0 review: ``open_since`` is when the counter last changed
         (22:47 UTC); the midnight it missed is ``open_midnight``."""
         start, now = pd.Timestamp("2026-10-01 00:00"), pd.Timestamp("2026-10-16 12:00")
         ds, vals = _punctual(start, pd.Timestamp("2026-10-15 22:50"))
@@ -170,7 +170,7 @@ class TestDetector:
         assert r.judged == 2 and r.latency is None and r.spans == []
 
     def test_a_long_outage_does_not_make_the_counter_look_lazy(self):
-        """v2.61.0 review: nor inactive. The three outage days hold no
+        """v2.63.0 review: nor inactive. The three outage days hold no
         change and are left out of the activity share (counted in, its
         median over the six complete days would be 0.5); the span starts at
         the last change, 22:57 UTC."""
@@ -195,7 +195,7 @@ class TestDetector:
         assert r.spans == []
 
     def test_half_hour_zone_on_an_hourly_grid(self):
-        """v2.61.0 review: the span starts at the last change (16:57 UTC,
+        """v2.63.0 review: the span starts at the last change (16:57 UTC,
         22:27 local), so the 18:00 bin straddling the 18:30 UTC midnight is
         masked now; only the 16:00 bin holding the last change is kept."""
         kolkata = ZoneInfo("Asia/Kolkata")
@@ -344,7 +344,7 @@ class TestFetchPath:
                                        old["y"][:MIDNIGHT - pd.Timedelta(minutes=1)])
         assert any("has probably stopped reporting" in r.getMessage()
                    for r in caplog.records)
-        # v2.61.0 review: "since" is the counter's last change (22:47 UTC,
+        # v2.63.0 review: "since" is the counter's last change (22:47 UTC,
         # whose 22:30 bin is kept), "midnight" the one it missed.
         flag = app._stuck_daily_counter["house_load"]
         assert flag["since"] == pd.Timestamp("2026-07-14 22:47")
@@ -362,7 +362,7 @@ class TestFetchPath:
         assert "house_load" not in app._stuck_daily_counter
 
     def test_historical_outage_is_masked_and_other_days_unchanged(self, tmp_path, monkeypatch):
-        """v2.61.0 review: the span now runs from the bin after the one
+        """v2.63.0 review: the span now runs from the bin after the one
         holding the last change (20:57 UTC, so 21:00) through the bin
         holding the recovery reading (05:02 UTC, so 05:00), 17 bins; before,
         the two hours before midnight stayed zero use and the recovery bin
@@ -429,7 +429,7 @@ class TestSeed:
         return app.ha_interface.captured["sensor.mlfl_house_load_cumulative"][1]
 
     def test_stuck_counter_seeds_from_zero(self, tmp_path, caplog):
-        """v2.61.0 review: the seed now reads the live state even with the
+        """v2.63.0 review: the seed now reads the live state even with the
         flag set (it did not before), and seeds 0 because it still holds
         the stuck reading; a flag left by a failed fetch must not seed 0
         after the counter has moved (``test_stuck_daily_counter_review``)."""

@@ -92,7 +92,7 @@ class _Bench:
                 self.appstate.end_benchmark(name)
 
     async def stop(self, name) -> bool:
-        """main's ``_stop_training`` contract (v2.61.0): cancel every live
+        """main's ``_stop_training`` contract (v2.63.0): cancel every live
         job of the experiment before awaiting any, clear the running flag,
         return whether anything was stopped. The stand-in knows the one
         registry these routes fill, the pipeline tasks; main also stops the
@@ -276,7 +276,7 @@ def test_stop_removes_a_queued_benchmark(bench):
     assert "exp_c" not in bench.ran
 
 
-# --- stop on a card that is running and queued (v2.61.0) -------------------
+# --- stop on a card that is running and queued (v2.63.0) -------------------
 #
 # An experiment can be queued while idle and then have a scheduled lab
 # benchmark of it start, which sets the running flag while the queue entry

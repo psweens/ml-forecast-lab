@@ -1,4 +1,4 @@
-"""v2.61.0: the stuck-daily-counter check, as fixed after its review.
+"""v2.63.0: the stuck-daily-counter check, as fixed after its review.
 
 The first cut of ``find_stuck_daily_counter`` judged a counter punctual on
 any change within the hour after midnight, so healthy counters were masked,

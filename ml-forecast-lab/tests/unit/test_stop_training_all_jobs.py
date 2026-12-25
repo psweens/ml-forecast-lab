@@ -1,4 +1,4 @@
-"""v2.61.0: Stop Training stops every job of the experiment.
+"""v2.63.0: Stop Training stops every job of the experiment.
 
 Two jobs can be live for one experiment: a scheduled retrain started by
 ``_retrain_queue_consumer`` (registered in ``_running_tasks``, run while

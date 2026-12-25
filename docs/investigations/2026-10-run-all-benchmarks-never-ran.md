@@ -92,7 +92,7 @@ behaviour checks, it fixes the repro but:
 
 ## Left on the same path (not changed)
 
-- *Fixed in v2.61.0* (see `2026-12-robustness-gaps.md`).
+- *Fixed in v2.63.0* (see `2026-12-robustness-gaps.md`).
   `_stop_training_trigger` cancelled only one task: it checked `_running_tasks`
   before `_pipeline_tasks`. If a UI benchmark for X had left the queue and was
   waiting on the training lock behind a scheduled run of X, Stop cancelled the

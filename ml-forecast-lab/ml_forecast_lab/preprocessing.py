@@ -445,7 +445,7 @@ def cumulative_to_interval(
     return diffs_adj.astype('float64')
 
 
-# v2.61.0: a daily counter (source_is_cumulative + reset_daily) that has
+# v2.63.0: a daily counter (source_is_cumulative + reset_daily) that has
 # held a nonzero reading past local midnight is stuck, not quiet, but only if
 # its own history shows that no change after midnight cannot be explained by
 # no use. Two conditions, both on the recorder's own rows:
@@ -531,7 +531,7 @@ def _active_hour_shares(change_times: np.ndarray, midnights: pd.DatetimeIndex,
     """Per complete local day (between consecutive ``midnights``) holding at
     least one change, the share of its local clock hours holding a change.
 
-    v2.61.0. Hours are real local clock hours: a change's hour is the UTC
+    v2.63.0. Hours are real local clock hours: a change's hour is the UTC
     instant its local wall-clock hour started, so the repeated hour of an
     autumn clock change counts twice and a day has 23, 24 or 25 of them.
     """
@@ -561,7 +561,7 @@ def find_stuck_daily_counter(
 ) -> StuckCounterReport:
     """Spans in which a daily-reset counter was stuck rather than quiet.
 
-    v2.61.0. HA records a state only when it changes, so a counter that logs
+    v2.63.0. HA records a state only when it changes, so a counter that logs
     nothing for hours is normally just idle, and the fetch path carries its
     last reading forward. A ``reset_daily`` counter holding a nonzero
     reading past local midnight is different when the counter changes
@@ -680,7 +680,7 @@ def mask_stuck_spans(
 ) -> Tuple[pd.Series, List[int]]:
     """Set the grid bins inside each stuck span to NaN (unmeasured).
 
-    v2.61.0. ``series`` is the resampled grid of interval use, each bin
+    v2.63.0. ``series`` is the resampled grid of interval use, each bin
     ``[b, b + freq)`` holding the readings recorded in it (left-closed, as
     ``resample_to_grid``; a reading exactly on a boundary is in the bin it
     starts). For a span ``(start, end)`` the bin holding ``start`` (the

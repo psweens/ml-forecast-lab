@@ -1,9 +1,9 @@
-# Three robustness gaps from the October log review (v2.61.0)
+# Three robustness gaps from the October log review (v2.63.0)
 
-**Status:** Shipped in v2.61.0. All three were found reading a four-day
+**Status:** Shipped in v2.63.0. All three were found reading a four-day
 production log of v2.52.3 (an experiment forecasting house load with two
 sensors subtracted, a hot-water demand experiment and a solar experiment),
-and all three were still present in v2.60.0. An independent review of the
+and all three were still present in v2.62.0. An independent review of the
 first cut found 19 problems, several of them real defects in the first cut
 itself (a forecast published from midnight while a counter was stuck,
 healthy counters judged stuck, a cancelled retrain leaving no model); the

@@ -65,16 +65,16 @@ the sensor measured once the loads are taken out):
   wrote:
   - nothing, when a configured subtract sensor's fetch failed (net would be
     partly subtracted), and the seed keeps its last complete value. Since
-    v2.61.0 the same holds when only the sensor's cached rows were served:
+    v2.63.0 the same holds when only the sensor's cached rows were served:
     HA failed, or returned nothing while the sensor's live state says it is
     gone (no state, or a state other than the last recorded one);
   - nothing before every subtract sensor's history starts (the leading
-    gap in the `apply_load_subtract` audit). Until v2.61.0 the target came
+    gap in the `apply_load_subtract` audit). Until v2.63.0 the target came
     from the app's cache but the subtract sensors were fetched whole from
     HA, whose recorder keeps less: with the defaults (`days_history` 14,
     recorder 10 days) the oldest days would be written with nothing
     subtracted. Before this guard, a restart reverted correct rows on those
-    days to gross (a probe day went from 28.5 to 47.5 kWh). Since v2.61.0
+    days to gross (a probe day went from 28.5 to 47.5 kWh). Since v2.63.0
     the subtract sensors are cached like the target, in the entity's own
     table (`2026-12-robustness-gaps.md`, section 1), so the gap left is
     target history from before a sensor was first fetched that the
