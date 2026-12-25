@@ -160,8 +160,12 @@ class TestIncrementActuals:
 
     def test_perfect_forecast_scores_zero(self, counter_db):
         """A model that forecasts the training label exactly gets a zero
-        band, full coverage and zero error, quiet bins included."""
+        band, full coverage and zero error, quiet bins included.
+
+        v2.60.0: the bin of the latest reading is still being filled and
+        is not scored, hence one bin fewer than have an increment."""
         db, table, readings, grid, inc = counter_db
+        scored = len(grid) - 2
         db.ensure_forecast_log_table()
         for i in range(1, len(grid)):
             target = grid[i].to_pydatetime()
@@ -178,19 +182,19 @@ class TestIncrementActuals:
             "demand", table, level=0.8, max_age_days=3650,
             source_is_cumulative=True, **kw,
         )
-        assert cq["total_samples"] == len(grid) - 1
+        assert cq["total_samples"] == scored
         assert cq["fallback_quantile"] == pytest.approx(0.0, abs=1e-9)
 
         cov = db.get_forecast_coverage(
             "demand", table, max_age_days=3650, source_is_cumulative=True, **kw,
         )
-        assert cov["overall"] == {"coverage": 1.0, "n": len(grid) - 1}
+        assert cov["overall"] == {"coverage": 1.0, "n": scored}
 
         acc = db.get_forecast_accuracy(
             "demand", table, max_age_days=3650, interval_minutes=INTERVAL,
             evaluation_mode="increment", model_name="lightgbm",
         )
-        assert sum(acc["lead_time_curve"]["sample_count"]) == len(grid) - 1
+        assert sum(acc["lead_time_curve"]["sample_count"]) == scored
         assert max(acc["lead_time_curve"]["mae"]) == pytest.approx(0.0, abs=1e-9)
 
 
@@ -277,7 +281,9 @@ class TestRestartsAndDips:
                     "lightgbm", upper_bounds=[0.05], lower_bounds=[0.01],
                     model_version="v1",
                 )
-        scored = len(grid) - 1                   # every bin but the dip
+        # Every bin but the dip and, from v2.60.0, the bin of the latest
+        # reading, which is still being filled.
+        scored = len(grid) - 2
         kw = dict(model_name="lightgbm", model_version="v1",
                   interval_minutes=INTERVAL)
         cq = db.get_conformal_quantiles(
@@ -294,7 +300,7 @@ class TestRestartsAndDips:
         )
         assert sum(acc["lead_time_curve"]["sample_count"]) == 2 * scored
         assert acc["typical_interval_demand"] == pytest.approx(
-            (45 * 0.03 + 0.54) / 46, abs=1e-4,
+            (44 * 0.03 + 0.54) / 45, abs=1e-4,
         )
         ev = db.get_forecast_evolution(
             "energy", table, n_cycles=500, interval_minutes=INTERVAL,

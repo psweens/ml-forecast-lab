@@ -1,5 +1,77 @@
 # Changelog
 
+## 2.60.0
+
+### Fixed
+
+**The 80% band holds about 80% of readings again, including after each retrain.**
+
+- The `_upper_80` / `_lower_80` sensors were too narrow for most of each
+  day. In tests with the default daily retrain they held between half and
+  two thirds of readings instead of 80%.
+- This affected every experiment in production.
+- The band is now sized from the last 14 days of forecasts by the same
+  model, however often it was retrained in that time.
+- Expect a wider band from the first forecast after updating. Nothing
+  retrains.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-bands-and-published-totals.md)
+
+**The `_cumulative` sensor of a power sensor is now an energy.**
+
+- For a sensor in W or kW, `sensor.mlfl_<name>_cumulative` added up the
+  power values and labelled the sum W or kW. It read twice the real energy
+  at a 30-minute interval and four times at 15 minutes.
+- It is now the energy of the forecast, in Wh or kWh. Sensors in other
+  units, and running totals that reset daily, keep their unit.
+- If an automation or dashboard uses this sensor, check its thresholds:
+  the values are smaller.
+- Home Assistant will show a "The unit has changed" repair for this
+  sensor. Choose **Fix issue**, then **Delete all old statistic data for
+  this entity**: the old values were not energies.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-bands-and-published-totals.md)
+
+**The band is the right width at each point along the forecast.**
+
+- For sensors that are harder to forecast the further ahead you look
+  (battery charge, humidity, temperature), the band was too wide for the
+  next interval and too narrow at the far end of the forecast.
+- Each step now takes its width from past errors made the same time ahead.
+- Sensors whose forecast is about as accurate at every step see little
+  change.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-bands-and-published-totals.md)
+
+**Running a benchmark no longer wipes the forecast history of the model you promoted.**
+
+- A benchmark on an experiment in production could empty the Forecast
+  Accuracy tab and leave the band uncalibrated for some hours, even when
+  the promoted model won again.
+- It happened whenever another model led the table at any point in the run.
+- A benchmark now leaves the publishing model's history alone. Other
+  models' history is still cleared when a different model takes over.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-bands-and-published-totals.md)
+
+**The interval still in progress is no longer counted as a miss.**
+
+- For running-total sensors (`source_is_cumulative`), the interval still
+  being measured was compared with its whole forecast, which looked like a
+  shortfall.
+- This lowered the coverage figure on the Forecast Accuracy tab and
+  widened the band.
+- An interval is now compared with its forecast once it has finished, so
+  the newest point on the Forecast Accuracy tab appears one interval later.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-bands-and-published-totals.md)
+
+**The end-of-today total of a daily counter no longer runs slightly low.**
+
+- For running totals that reset each day (`source_is_cumulative` with
+  `reset_daily`), the end-of-today value of the `_cumulative` sensor left
+  out what is used between now and the start of the next interval.
+- After a quiet spell it could instead count an interval that was already
+  over.
+- Both are now allowed for. Expect the value to be slightly higher, by up
+  to one interval's use.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-bands-and-published-totals.md)
+
 ## 2.59.0
 
 ### Fixed

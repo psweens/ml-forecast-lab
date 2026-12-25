@@ -1699,7 +1699,26 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
         # Track whether the champion name actually changed. Re-promoting
         # the same name (idempotent click) shouldn't wipe forecast_log
         # since there's no new model to disambiguate from.
+        # v2.60.0: the model being replaced is the one that publishes, the
+        # promoted model in mlfl.yaml. ``best_model`` is the last
+        # benchmark's best, which is often the very model being promoted;
+        # compared with that, the outgoing model's rows were never pruned.
+        from ml_forecast_lab.config import load_config, save_experiment_field
+        config_path = _find_config_path()
         previous_model = exp_status.best_model
+        if config_path:
+            try:
+                _current = next(
+                    (e for e in load_config(config_path).experiments
+                     if e.name == name), None,
+                )
+                if (
+                    _current is not None and _current.mode == "production"
+                    and _current.production_model
+                ):
+                    previous_model = _current.production_model
+            except Exception as e:
+                logger.debug(f"Promote: could not read the current model: {e}")
         champion_changed = (previous_model != model_name)
 
         # Update in-memory status
@@ -1715,8 +1734,6 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
         # selected_model so the Results-tab UI highlights match after
         # a restart (promote implicitly aligns the selection with the
         # new champion).
-        from ml_forecast_lab.config import load_config, save_experiment_field
-        config_path = _find_config_path()
         if config_path:
             try:
                 save_experiment_field(config_path, name, "production_model", model_name)
@@ -3125,6 +3142,9 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
             # default 0.8 case.
             import math as _math
             n_need = max(10, int(_math.ceil(10.0 / max(1e-6, 1.0 - level))))
+            # v2.60.0: all retrains of the model, as the published band
+            # is sized (model_version=None), so the chip does not read
+            # "calibrating" after each retrain while bands are published.
             cq = await asyncio.to_thread(
                 db.get_conformal_quantiles,
                 name, actuals_table,
@@ -3133,7 +3153,7 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
                 exp_cfg.interval_minutes,
                 14,
                 n_need,
-                model_version,
+                None,
                 bool(exp_cfg.source_is_cumulative),
             )
             n_have = int(cq.get("total_samples") or 0)

@@ -328,10 +328,35 @@ RESIDUAL_CONDITIONS = ('lead', 'level', 'slot')
 LEVEL_BINS = 8
 
 
+def _lead_scales(
+    lead: np.ndarray, residual: np.ndarray, new_lead: np.ndarray,
+    min_samples: int,
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """The usual size of an error at each past error's lead and at each new
+    forecast's lead: the mean absolute error there, or over all leads for a
+    lead with fewer than ``min_samples`` errors. ``None`` when any of them
+    is zero, so nothing can be divided by it."""
+    size = np.abs(residual)
+    pooled = float(size.mean())
+    leads, inverse, counts = np.unique(lead, return_inverse=True, return_counts=True)
+    by_lead = np.where(
+        counts >= min_samples,
+        np.bincount(inverse, weights=size) / counts, pooled,
+    )
+    past = by_lead[inverse]
+    at = np.searchsorted(leads, new_lead)
+    known = (at < leads.size) & (leads[np.minimum(at, leads.size - 1)] == new_lead)
+    new = np.where(known, by_lead[np.minimum(at, leads.size - 1)], pooled)
+    if not (np.isfinite(pooled) and (past > 0).all() and (new > 0).all()):
+        return None
+    return past, new
+
+
 def level_conditioned_offsets(
     predicted: np.ndarray, residual: np.ndarray, new_predicted: np.ndarray,
     levels: Sequence[float], bins: int = LEVEL_BINS,
     min_samples: int = MIN_RESIDUALS_PER_BUCKET,
+    lead: Optional[np.ndarray] = None, new_lead: Optional[np.ndarray] = None,
 ) -> Optional[np.ndarray]:
     """
     Quantile offsets for new forecasts from past signed errors, grouped by
@@ -346,11 +371,19 @@ def level_conditioned_offsets(
     first and too narrow for the second. A group with fewer than
     ``min_samples`` errors uses the pooled quantiles.
 
+    With ``lead`` (one per past error) and ``new_lead`` (one per new
+    forecast), each error is first divided by the usual size of an error at
+    its own lead, and each new forecast's offsets are multiplied by the
+    usual size at its lead (see ``_lead_scales``). Errors that grow with
+    lead then give a band that widens along the horizon; without the leads
+    every step gets the width of all leads together, too wide for the next
+    interval and too narrow for the last. The grouping by forecast size is
+    unchanged. v2.60.0: the published band passes the leads; the
+    evaluation's ``'level'`` distribution does not yet.
+
     Returns an array of shape ``(len(new_predicted), len(levels))`` to add
     to the new forecasts, or ``None`` when there are fewer than
-    ``min_samples`` past errors in total. This is the one construction
-    behind both the published asymmetric band and the evaluation's
-    ``'level'`` distribution.
+    ``min_samples`` past errors in total.
     """
     predicted = np.asarray(predicted, dtype=float).ravel()
     residual = np.asarray(residual, dtype=float).ravel()
@@ -360,6 +393,14 @@ def level_conditioned_offsets(
         return None
     new_predicted = np.asarray(new_predicted, dtype=float)
     lv = np.asarray(levels, dtype=float)
+    new_scale = None
+    if lead is not None and new_lead is not None:
+        scales = _lead_scales(
+            np.asarray(lead, dtype=float).ravel()[ok], residual,
+            np.asarray(new_lead, dtype=float).ravel(), min_samples,
+        )
+        if scales is not None:
+            residual, new_scale = residual / scales[0], scales[1]
     pooled = np.quantile(residual, lv)
     edges = np.unique(
         np.quantile(predicted, np.linspace(0, 1, bins + 1)[1:-1])
@@ -370,6 +411,8 @@ def level_conditioned_offsets(
     for b in np.unique(new_bin):
         e = residual[past_bin == b]
         out[new_bin == b] = np.quantile(e, lv) if e.size >= min_samples else pooled
+    if new_scale is not None:
+        out = out * new_scale[:, None]
     return out
 
 

@@ -1519,6 +1519,22 @@ class CachedForecast:
     diag: dict = dataclasses.field(default_factory=dict)
 
 
+# v2.60.0: the energy unit a running total of a power forecast is published
+# in. Spelling matters where it changes the unit (mW, MW).
+_ENERGY_UNIT_FOR_POWER = {
+    "mW": "mWh", "W": "Wh", "kW": "kWh", "MW": "MWh", "GW": "GWh", "TW": "TWh",
+}
+
+
+def _energy_unit_for_power(units) -> Optional[str]:
+    """``"kW"`` → ``"kWh"``; ``None`` when ``units`` is not a power unit."""
+    unit = str(units or "").strip()
+    if unit in _ENERGY_UNIT_FOR_POWER:
+        return _ENERGY_UNIT_FOR_POWER[unit]
+    # "kw" or "KW" can only mean kilowatts.
+    return {"kw": "kWh", "gw": "GWh", "tw": "TWh"}.get(unit.lower())
+
+
 @dataclasses.dataclass
 class ConformalBands:
     """Split-conformal band around a point forecast (v2.52.2)."""
@@ -4520,42 +4536,52 @@ class MLForecastLabApp:
 
         # Update experiment status with best model; default selected_model
         # to rank-1 if the user hasn't manually chosen one yet.
+        # v2.60.0: this runs after every model of a benchmark, and the
+        # leader while it is still running is provisional. It fills an
+        # empty status but does not replace the model already there, so
+        # the comparison below is made once, against the model that led
+        # before the benchmark started.
         exp_status = self.web_app.state.appstate.experiment_statuses.get(exp_cfg.name)
+        provisional = status == "running"
         champion_changed = False
-        if exp_status and best_model_name:
+        if exp_status and best_model_name and not (
+            provisional and exp_status.best_model
+        ):
             champion_changed = (exp_status.best_model != best_model_name)
             exp_status.best_model = best_model_name
             if not exp_status.selected_model:
                 exp_status.selected_model = best_model_name
 
-        # Clear forecast_log rows issued under the previous champion when
-        # the benchmark actually promotes a new one, so the stability
-        # metric doesn't pool residuals across two model-weight regimes.
-        # Gated on ExperimentCfg.clear_forecast_log_on_retrain (default
-        # True); no-op when the champion hasn't changed.
+        # Clear forecast_log rows of other models when a finished benchmark
+        # changes the best one, so the stability metric doesn't pool
+        # residuals across two models. Gated on
+        # ExperimentCfg.clear_forecast_log_on_retrain (default True).
         #
-        # Pass exclude_model_name=best_model_name so the INCOMING
-        # champion's residuals (and any from this run already logged
-        # under its name) survive — without it the conformal residual
-        # buffer is wiped experiment-wide and the published _upper_/
-        # _lower_ bands disappear for ~10 forecast cycles while the
-        # new champion accumulates enough residuals.
+        # v2.60.0: the rows kept are those of the model that publishes: the
+        # promoted model, which goes on publishing whatever a later
+        # benchmark finds, else the new best. They are the residuals behind
+        # its band and its accuracy figures. Keeping the benchmark's best
+        # instead, and pruning on every provisional change of leader,
+        # deleted a promoted model's whole log whenever another backend led
+        # the table, even briefly.
         if (
             champion_changed
+            and not provisional
             and self.history_db
             and getattr(exp_cfg, "clear_forecast_log_on_retrain", True)
         ):
+            keep_model = self._production_model_name(exp_cfg)
             try:
                 deleted = self.history_db.cleanup_forecast_log(
                     exp_cfg.name, datetime.utcnow(),
-                    exclude_model_name=best_model_name,
+                    exclude_model_name=keep_model,
                 )
                 if deleted:
                     logger.info(
-                        f"Champion change for {exp_cfg.name} "
-                        f"({best_model_name}): cleared {deleted} "
-                        f"pre-promotion forecast_log rows "
-                        f"(retained rows belonging to new champion)"
+                        f"Best model for {exp_cfg.name} is now "
+                        f"{best_model_name}: cleared {deleted} "
+                        f"forecast_log rows of other models "
+                        f"(kept those of {keep_model})"
                     )
             except Exception as e:
                 logger.warning(
@@ -7739,7 +7765,7 @@ class MLForecastLabApp:
         y_pred: np.ndarray,
         ds_future: pd.DatetimeIndex,
         model_name: str,
-        model_version: Optional[str],
+        issued_at: Optional[datetime] = None,
         level: Optional[float] = None,
     ) -> Optional[ConformalBands]:
         """The split-conformal band for a forecast, or None during cold start.
@@ -7747,6 +7773,16 @@ class MLForecastLabApp:
         v2.52.2: extracted unchanged from ``_publish_forecast_sensors`` so
         the replay tool computes bands through the same code. The caller
         owns the production-mode / history-DB gate and the error handling.
+
+        v2.60.0: each step is sized from the errors every retrain of
+        ``model_name`` made at that step's lead, inside the lookback window.
+        From v2.24.0 the errors were those of the current retrain alone,
+        which exist only at the leads that have elapsed since it: with a
+        daily retrain most of the horizon took one width from the short
+        leads, and the band held far fewer outcomes than its level.
+        ``issued_at`` is the instant ``log_forecast`` will measure this
+        forecast's leads from; without it the forecast is taken as issued
+        during the interval before its first step.
         """
         # v2.55.0: with load_subtract, residuals against the target after
         # subtraction — the raw target's sized the band from the subtracted
@@ -7757,21 +7793,6 @@ class MLForecastLabApp:
             if level is not None
             else float(getattr(exp_cfg, 'conformal_coverage', 0.8))
         )
-        # Pin residual quantiles to the current model_version
-        # when we have enough calibrated residuals for it;
-        # otherwise pool across all weight regimes of this
-        # model so bands still get published during the
-        # cold-start period right after a retrain.
-        #
-        # Without this fallback, v2.24.0 introduced a
-        # regression where the conformal query filtered so
-        # strictly to the fresh (hours-old) model_version that
-        # it returned zero usable quantiles. `have_intervals`
-        # then stayed False, so the _upper_{pct} / _lower_{pct}
-        # sensors stopped being written at all — HA kept
-        # showing their stale pre-retrain values and the user
-        # saw "some forecast sensors aren't updating".
-        current_version = model_version
         # v2.52.4: a cumulative target logs per-interval deltas, so its
         # residuals are taken against the actuals deltas, not the raw
         # counter — the bands were sized from the running daily total.
@@ -7792,53 +7813,33 @@ class MLForecastLabApp:
             actuals_table,
             level=target_level,
             model_name=model_name,
-            model_version=current_version,
             interval_minutes=exp_cfg.interval_minutes,
             source_is_cumulative=source_is_cumulative,
             **_cq_extra,
         )
-        pooled = False
-        if (
-            current_version
-            and (cq.get("fallback_quantile") is None
-                 or cq.get("total_samples", 0) < 10)
-        ):
-            cq_all = await asyncio.to_thread(
-                self.history_db.get_conformal_quantiles,
-                exp_cfg.name,
-                actuals_table,
-                level=target_level,
-                model_name=model_name,
-                model_version=None,
-                interval_minutes=exp_cfg.interval_minutes,
-                source_is_cumulative=source_is_cumulative,
-                **_cq_extra,
-            )
-            if cq_all.get("fallback_quantile") is not None:
-                logger.info(
-                    f"  Conformal bands: falling back to all-versions "
-                    f"pool for {exp_cfg.name} (current version has "
-                    f"{cq.get('total_samples', 0)} residuals, need >=10)"
-                )
-                cq = cq_all
-                pooled = True
         quantiles = cq.get("quantiles") or {}
         fallback = cq.get("fallback_quantile")
         if fallback is None:
             return None
         bucket_min = max(1, int(exp_cfg.interval_minutes))
-        # Lead-minutes w.r.t. the effective issuance time
-        # (one interval before ds_future[0]); matches the
-        # convention used by log_forecast's lead computation
-        # to within a retrieval-cycle of clock skew.
-        issued_ref = ds_future[0] - pd.Timedelta(
-            minutes=exp_cfg.interval_minutes
-        )
-        lead_min_arr = np.array([
-            int((ts - issued_ref).total_seconds() / 60)
-            for ts in ds_future
-        ], dtype=int)
-        lead_buckets = (lead_min_arr // bucket_min) * bucket_min
+        # v2.60.0: each step's lead as log_forecast stores it, in the
+        # buckets the query groups by (SQLite's integer division truncates
+        # towards zero, hence np.fix). Measured from the start of the
+        # interval before the first step, as it was, step k read the
+        # errors logged for step k+1, and the last step found none.
+        if issued_at is None:
+            lead_min_arr = np.arange(len(ds_future), dtype=int) * bucket_min
+        else:
+            from ml_forecast_lab.db import HistoryDB
+            issued_ref = pd.Timestamp(issued_at)
+            if ds_future.tz is None and issued_ref.tzinfo is not None:
+                issued_ref = issued_ref.tz_convert("UTC").tz_localize(None)
+            elif ds_future.tz is not None and issued_ref.tzinfo is None:
+                issued_ref = issued_ref.tz_localize("UTC")
+            lead_min_arr = np.array([
+                HistoryDB.lead_minutes(issued_ref, ts) for ts in ds_future
+            ], dtype=int)
+        lead_buckets = np.fix(lead_min_arr / bucket_min).astype(int) * bucket_min
         q_vec = np.array([
             quantiles.get(int(b), fallback)
             for b in lead_buckets
@@ -7850,15 +7851,23 @@ class MLForecastLabApp:
             # v2.58.0: lower and upper offsets from past signed errors made
             # when the forecast was of similar size. Falls back to the
             # symmetric band above until enough pairs are calibrated.
+            # v2.60.0: and scaled by the usual size of an error at each
+            # step's lead, where the pairs carry their lead.
             from ml_forecast_lab.benchmark.horizon import (
                 level_conditioned_offsets,
             )
-            pairs = np.asarray(
-                cq.get("signed_residuals") or [], dtype=float,
-            ).reshape(-1, 2)
+            signed = cq.get("signed_residuals") or []
+            pairs = np.asarray(signed, dtype=float).reshape(
+                -1, len(signed[0]) if signed else 3,
+            )
+            by_lead = (
+                {"lead": pairs[:, 2], "new_lead": lead_buckets}
+                if pairs.shape[1] >= 3 else {}
+            )
             offsets = level_conditioned_offsets(
                 pairs[:, 0], pairs[:, 1], np.asarray(y_pred, dtype=float),
                 [(1.0 - target_level) / 2.0, (1.0 + target_level) / 2.0],
+                **by_lead,
             )
             if offsets is not None:
                 y_pred_lower = (y_pred + offsets[:, 0]).astype(np.float32)
@@ -7875,9 +7884,11 @@ class MLForecastLabApp:
             # Only where the band would go negative; the clip does not
             # construct the band.
             y_pred_lower = np.maximum(y_pred_lower, 0.0)
+        versions = int(cq.get("versions") or 0)
         logger.info(
             f"  Conformal {int(target_level*100)}% band ({shape}): "
-            f"n={cq.get('total_samples', 0)} residuals, "
+            f"n={cq.get('total_samples', 0)} residuals from "
+            f"{versions} retrain(s), "
             f"median width={float(np.median(y_pred_upper - y_pred_lower)):.3f}"
         )
         return ConformalBands(
@@ -7886,7 +7897,7 @@ class MLForecastLabApp:
             upper=y_pred_upper,
             lower=y_pred_lower,
             total_samples=int(cq.get("total_samples", 0)),
-            pooled_versions=pooled,
+            pooled_versions=versions > 1,
         )
 
     async def _publish_forecast_sensors(
@@ -7900,6 +7911,7 @@ class MLForecastLabApp:
         y_pred_upper: Optional[np.ndarray] = None,
         y_pred_lower: Optional[np.ndarray] = None,
         interval_level: Optional[float] = None,
+        issued_at: Optional[datetime] = None,
     ) -> bool:
         """Publish forecast sensors to Home Assistant.
 
@@ -7921,6 +7933,11 @@ class MLForecastLabApp:
 
         Conditionally publishes ``_interval``: per-interval increments (only
         when ``source_is_cumulative`` — otherwise duplicates ``_forecast``).
+
+        ``issued_at`` is the instant the forecast counts as issued: the
+        clock when omitted, as in production. A forecast computed for an
+        explicit instant is published as issued then, so its leads are
+        those a replay of it measures (v2.60.0).
 
         Returns True when every sensor post succeeded.
         """
@@ -7951,7 +7968,10 @@ class MLForecastLabApp:
         # instant. Without this the forecast_log's issued_at, the cumulative
         # reset-daily boundary, and each sensor's HA last_updated all drift
         # apart by the time the sequential awaits complete.
-        issued_at = datetime.now(timezone.utc)
+        if issued_at is None:
+            issued_at = datetime.now(timezone.utc)
+        elif issued_at.tzinfo is None:
+            issued_at = issued_at.replace(tzinfo=timezone.utc)
         issued_at_iso = issued_at.isoformat()
 
         units = await self._resolve_units(exp_cfg)
@@ -8016,10 +8036,9 @@ class MLForecastLabApp:
             and exp_cfg.mode == "production"
         ):
             try:
-                cached = self._cached_models.get(exp_cfg.name) or {}
                 bands = await self._conformal_bands(
                     exp_cfg, y_pred, ds_future, model_name,
-                    cached.get("model_version"), level=interval_level,
+                    issued_at=issued_at, level=interval_level,
                 )
                 if bands is not None:
                     y_pred_upper, y_pred_lower = bands.upper, bands.lower
@@ -8228,20 +8247,35 @@ class MLForecastLabApp:
                 except Exception:
                     today_seed = 0.0
 
-            running_by_day: dict = {}
+            # v2.60.0: the reading covers the day up to issued_at, and the
+            # slots need not start there. Each slot counts for the part of
+            # it still to come: all of it, or less when the target has been
+            # quiet and the slots start at an interval that is under way
+            # or already over. When the first slot starts after issued_at,
+            # the rest of the interval in progress has no slot of its own
+            # and is valued at the first slot's rate. Before, every slot
+            # was added whole and that remainder was left out.
+            step = pd.Timedelta(minutes=exp_cfg.interval_minutes)
+            issued_ts = pd.Timestamp(issued_at)
+            to_come = [
+                float(val) * min(max(
+                    (ts + step - max(ts, issued_ts)) / step, 0.0), 1.0)
+                for ts, val in zip(ds_future_aware, y_pred)
+            ]
+            in_progress = float(y_pred[0]) * min(max(
+                (ds_future_aware[0] - issued_ts) / step, 0.0), 1.0)
+            running_by_day: dict = {now_local_date: today_seed + in_progress}
             cum_list = []
             # Headline state = the projected end-of-today total (last forecast
             # point still within today's local date). Keeps the sensor's state
             # directly comparable to sensor.<target>_today at midnight rather
             # than landing mid-way through day-after-tomorrow.
-            end_of_today_value = today_seed
-            for ts, val in zip(ds_future_aware, y_pred):
+            end_of_today_value = today_seed + in_progress
+            for ts, val in zip(ds_future_aware, to_come):
                 local_ts = ts.tz_convert(local_tz)
                 day_key = local_ts.date()
                 if day_key not in running_by_day:
-                    running_by_day[day_key] = (
-                        today_seed if day_key == now_local_date else 0.0
-                    )
+                    running_by_day[day_key] = 0.0
                 running_by_day[day_key] += float(val)
                 cum_value = round(running_by_day[day_key], 4)
                 if day_key == now_local_date:
@@ -8272,6 +8306,7 @@ class MLForecastLabApp:
                 **common_attrs,
             }
         elif np.any(np.asarray(y_pred) < 0):
+            cum_units = _energy_unit_for_power(units) or units
             # Signed predictions (e.g. net battery flow with PV export):
             # cumsum can drift unboundedly negative or positive and the
             # published "_cumulative" sensor stops matching the user's
@@ -8286,7 +8321,8 @@ class MLForecastLabApp:
             cum_state = "unknown"
             cum_attrs = {
                 "friendly_name": f"{publish_name} Cumulative Forecast",
-                "unit_of_measurement": units,
+                # The unit the total has when there is one (see below).
+                "unit_of_measurement": cum_units,
                 "icon": "mdi:chart-line-stacked",
                 "state_class": "measurement",
                 "status": "signed_predictions",
@@ -8295,7 +8331,15 @@ class MLForecastLabApp:
             }
             unknown_sensors.append(("_cumulative", "signed_predictions"))
         else:
-            cum_vals = np.cumsum(y_pred)
+            # v2.60.0: a power value is the average rate over its interval,
+            # so the running total of a power forecast is an energy: each
+            # value times the interval length, in the matching energy unit.
+            # The plain sum was published in the power unit and doubled
+            # when the interval halved.
+            cum_units = _energy_unit_for_power(units)
+            hours = exp_cfg.interval_minutes / 60.0 if cum_units else 1.0
+            cum_units = cum_units or units
+            cum_vals = np.cumsum(np.asarray(y_pred, dtype=float)) * hours
             cum_list = [
                 {"datetime": ts.isoformat(), "value": round(float(v), 4)}
                 for ts, v in zip(ds_future_aware, cum_vals)
@@ -8303,7 +8347,7 @@ class MLForecastLabApp:
             cum_state = round(float(cum_vals[-1]), 4)
             cum_attrs = {
                 "friendly_name": f"{publish_name} Cumulative Forecast",
-                "unit_of_measurement": units,
+                "unit_of_measurement": cum_units,
                 "icon": "mdi:chart-line-stacked",
                 # measurement (not total) — the state is a per-cycle snapshot
                 # of the predicted end-of-horizon cumulative, not a monotonic
@@ -9303,6 +9347,7 @@ class MLForecastLabApp:
             ds_future=fc.ds_future,
             model_name=fc.model_name,
             last_trained_iso=fc.last_trained.isoformat(),
+            issued_at=now,
         )
         return "ok" if published else "publish_failed"
 

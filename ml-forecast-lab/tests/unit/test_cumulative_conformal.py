@@ -17,6 +17,12 @@ training label's rule (pinned in ``test_increment_actuals.py``), and the
 non-cumulative path is unchanged. The replay key for
 ``get_conformal_quantiles`` carries the new flag only when it is set, so
 bundles recorded before it existed keep their keys.
+
+v2.60.0: the bin that holds the latest stored reading is still being filled
+and is not scored, so the fixture ends with one reading after its last
+target; and the band is sized by one query over every retrain of the model,
+where there were two (the current retrain, then all of them if it had fewer
+than ten errors).
 """
 
 from __future__ import annotations
@@ -83,6 +89,10 @@ def cumulative_db(tmp_path):
     table = db.safe_table_name(ENTITY)
     idx, inc, counter, keep = _daily_counter()
     db.store_history(table, pd.DataFrame({"ds": idx[keep], "value": counter[keep]}))
+    # A reading after the last target: the bin before it has finished.
+    db.store_history(table, pd.DataFrame({
+        "ds": [idx[-1] + timedelta(minutes=INTERVAL)], "value": [counter[-1]],
+    }))
 
     rng = np.random.default_rng(11)
     resid = rng.normal(0, 0.05, len(idx))
@@ -114,6 +124,34 @@ class TestConformalQuantiles:
         assert cq["quantiles"][INTERVAL] == pytest.approx(expected, rel=1e-6)
         # A delta-space band is a fraction of a kWh, not the daily total.
         assert cq["fallback_quantile"] < 0.2
+
+    def test_bin_of_the_latest_reading_is_not_scored(self, cumulative_db):
+        """v2.60.0: a forecast for the bin still being filled is compared
+        with nothing until a later reading shows the bin has finished."""
+        db, table, idx, _inc, _counter, _keep, _resid = cumulative_db
+        kw = dict(level=LEVEL, model_name="lightgbm", interval_minutes=INTERVAL)
+        before = {
+            flag: db.get_conformal_quantiles(
+                EXP, table, source_is_cumulative=flag, **kw)["total_samples"]
+            for flag in (True, False)
+        }
+        in_progress = (idx[-1] + timedelta(minutes=INTERVAL)).to_pydatetime()
+        db.log_forecast(
+            EXP, in_progress - timedelta(minutes=INTERVAL), [in_progress],
+            [5.0], "lightgbm", model_version="v1",
+        )
+        for flag in (True, False):
+            cq = db.get_conformal_quantiles(
+                EXP, table, source_is_cumulative=flag, **kw)
+            assert cq["total_samples"] == before[flag]
+        # One more reading, in the next bin: the forecast is now scored.
+        db.store_history(table, pd.DataFrame({
+            "ds": [in_progress + timedelta(minutes=INTERVAL)], "value": [99.0],
+        }))
+        for flag in (True, False):
+            cq = db.get_conformal_quantiles(
+                EXP, table, source_is_cumulative=flag, **kw)
+            assert cq["total_samples"] == before[flag] + 1
 
     def test_raw_mode_is_unchanged(self, cumulative_db):
         """Default (non-cumulative) calls keep the pre-v2.52.4 semantics:
@@ -226,20 +264,23 @@ def _future(n=3):
 
 class TestBandWiring:
     @pytest.mark.parametrize("cumulative", [True, False])
-    def test_pinned_and_pooled_queries_carry_the_flag(self, cumulative):
+    def test_the_query_over_all_retrains_carries_the_flag(self, cumulative):
         app = MLForecastLabApp()
         app.history_db = _RecordingDB([
-            {"fallback_quantile": None, "total_samples": 3},  # pinned: too few
-            {"quantiles": {}, "fallback_quantile": 0.5, "total_samples": 40},
+            {"quantiles": {}, "fallback_quantile": 0.5, "total_samples": 40,
+             "versions": 3},
         ])
         exp = _exp(source_is_cumulative=cumulative, reset_daily=cumulative)
         bands = asyncio.run(app._conformal_bands(
             exp, np.array([1.0, 1.0, 1.0], dtype=np.float32), _future(),
-            "lightgbm", "v2",
+            "lightgbm",
         ))
         assert bands is not None and bands.pooled_versions
-        assert [c["model_version"] for c in app.history_db.calls] == ["v2", None]
-        assert [c["source_is_cumulative"] for c in app.history_db.calls] == [cumulative] * 2
+        # v2.60.0: one query, not narrowed to the current retrain.
+        (call,) = app.history_db.calls
+        assert call.get("model_version") is None
+        assert call["model_name"] == "lightgbm"
+        assert call["source_is_cumulative"] == cumulative
 
 
 class _StubHA:

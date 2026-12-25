@@ -828,6 +828,16 @@ class TestAccuracySurvivesNullValues:
         )
         return pd.date_range(anchor, periods=5, freq="30min")
 
+    @staticmethod
+    def _store_actuals(db, grid, values):
+        """The grid's readings and one in the bin after it: the bin holding
+        the latest reading counts as still being filled and is not scored
+        (v2.60.0)."""
+        db.store_history("sensor_load", pd.DataFrame({
+            "ds": list(grid) + [grid[-1] + pd.Timedelta(minutes=30)],
+            "value": list(values) + [values[-1]],
+        }))
+
     @classmethod
     def _seed(cls, db, nan_predictions=False, nan_actuals=False):
         db.ensure_forecast_log_table()
@@ -835,9 +845,7 @@ class TestAccuracySurvivesNullValues:
         actual_vals = [10.0, 12.0, 15.0, 16.0, 18.0]
         if nan_actuals:
             actual_vals = [float("nan")] * len(actual_vals)
-        db.store_history("sensor_load", pd.DataFrame({
-            "ds": grid, "value": actual_vals,
-        }))
+        cls._store_actuals(db, grid, actual_vals)
 
         predictions = [2.0, 3.0, 1.0, 2.0]
         if nan_predictions:
@@ -892,9 +900,7 @@ class TestAccuracySurvivesNullValues:
         db = HistoryDB(tmp_db)
         db.ensure_forecast_log_table()
         grid = self._grid()
-        db.store_history("sensor_load", pd.DataFrame({
-            "ds": grid, "value": [10.0, 12.0, 15.0, 16.0, 18.0],
-        }))
+        self._store_actuals(db, grid, [10.0, 12.0, 15.0, 16.0, 18.0])
         db.log_forecast(
             experiment="demand", issued_at=grid[0], targets=list(grid[1:]),
             predictions=[12.0, float("nan"), 16.0, 18.0],

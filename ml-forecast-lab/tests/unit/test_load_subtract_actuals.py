@@ -458,8 +458,10 @@ class TestScoredOnTheNetTarget:
             )
 
         def mean_abs_error(table):
+            # The fixture's dates are fixed and the window counts back from
+            # the clock, so it has to be long enough on any date.
             acc = db.get_forecast_accuracy(
-                exp.name, table, 30, INTERVAL, evaluation_mode="increment",
+                exp.name, table, 3650, INTERVAL, evaluation_mode="increment",
             )
             maes = [m for m in acc["lead_time_curve"]["mae"] if m is not None]
             assert maes, acc
