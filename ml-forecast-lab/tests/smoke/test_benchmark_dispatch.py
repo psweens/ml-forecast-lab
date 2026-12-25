@@ -92,16 +92,26 @@ class _Bench:
                 self.appstate.end_benchmark(name)
 
     async def stop(self, name) -> bool:
-        task = self.appstate._pipeline_tasks.get(name)
-        if task and not task.done():
+        """main's ``_stop_training`` contract (v2.61.0): cancel every live
+        job of the experiment before awaiting any, clear the running flag,
+        return whether anything was stopped. The stand-in knows the one
+        registry these routes fill, the pipeline tasks; main also stops the
+        scheduled retrain and the jobs the other routes start."""
+        live = [
+            t for t in (self.appstate._pipeline_tasks.get(name),)
+            if t is not None and not t.done()
+        ]
+        if not live:
+            return False
+        for task in live:
             task.cancel()
+        for task in live:
             try:
                 await task
             except BaseException:
                 pass
-            self.appstate.end_benchmark(name)
-            return True
-        return False
+        self.appstate.end_benchmark(name)
+        return True
 
 
 def _wait(pred, timeout=3.0) -> bool:

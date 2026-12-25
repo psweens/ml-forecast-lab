@@ -1817,10 +1817,23 @@ class MLForecastLabApp:
         # Cooperative cancel flags for executor-thread training (audit
         # F10): task.cancel() can't interrupt a thread, so stop-training
         # also sets this event, which the epoch callbacks check.
-        self._cancel_events: Dict[str, threading.Event] = {}
+        # v2.61.0: one flag per run, paired with the task the run is in
+        # (_new_cancel_event), and Stop sets only the flags of the tasks
+        # it cancels. Keyed by experiment alone, Stop set the flag of
+        # whichever run had last created one, also one it left running.
+        self._cancel_events: Dict[str, list] = {}
+        # v2.61.0: the experiment's jobs started from the web UI (Retrain
+        # and the routes that retrain, tuning, Tune all, covariate
+        # analysis), task -> label, so Stop Training reaches them.
+        self._ui_jobs: Dict[str, Dict[asyncio.Task, str]] = {}
         # Sequential retrain queue — prevents parallel training
         self._retrain_queue: asyncio.Queue = asyncio.Queue()
         self._retrain_consumer_running = False
+        # v2.61.0: the entry _retrain_queue_consumer has taken off the
+        # queue and holds while it waits on _training_lock, as
+        # {"name", "stopped"}; Stop Training marks it stopped. A fresh
+        # dict per entry, so a mark never reaches a later retrain.
+        self._retrain_waiting: Optional[dict] = None
         # Global training lock — ensures only one training operation
         # (benchmark, retrain, tuning, or covariate analysis) runs at a
         # time across all code paths. v2.41.0 closed the gap where
@@ -2201,6 +2214,10 @@ class MLForecastLabApp:
 
             # Register covariate analysis callback
             async def _covariate_analysis_trigger(experiment_name: str, selected_model: str = "all"):
+                # v2.61.0: one of the experiment's jobs for Stop Training.
+                # Run Pipeline awaits this inside its own task, which Stop
+                # already reaches; registering that task again is harmless.
+                self._track_ui_job(experiment_name, "covariate analysis")
                 exp_cfg = None
                 for cfg in self.config.experiments:
                     if cfg.name == experiment_name:
@@ -2212,8 +2229,13 @@ class MLForecastLabApp:
                     # global training lock so it can't overlap a
                     # scheduled retrain or benchmark (audit F7).
                     async with self._training_lock:
+                        results = self.web_app.state.appstate.covariate_analysis_results
+                        before = results.get(experiment_name)
                         try:
                             await self._run_covariate_analysis(exp_cfg, selected_model=selected_model)
+                        except asyncio.CancelledError:
+                            self._mark_stopped_result(results, experiment_name, before)
+                            raise
                         except Exception as e:
                             logger.error(f"Covariate analysis failed: {e}", exc_info=True)
 
@@ -2223,15 +2245,23 @@ class MLForecastLabApp:
             async def _tuning_trigger(experiment_name: str, model_name: str,
                                       n_trials: int = 30, strategy: str = "tpe",
                                       param_schema: dict = None):
+                # v2.61.0: one of the experiment's jobs for Stop Training.
+                self._track_ui_job(experiment_name, "tuning")
                 try:
                     # Tuning runs n_trials × CV fits — a full training
                     # workload. Serialise behind the global training
                     # lock (audit F7: the lock's "all code paths" claim
                     # previously excluded tuning + covariate analysis).
                     async with self._training_lock:
-                        await self._run_tuning(
-                            experiment_name, model_name, n_trials, strategy, param_schema
-                        )
+                        results = self.web_app.state.appstate.tuning_results
+                        before = results.get(experiment_name)
+                        try:
+                            await self._run_tuning(
+                                experiment_name, model_name, n_trials, strategy, param_schema
+                            )
+                        except asyncio.CancelledError:
+                            self._mark_stopped_result(results, experiment_name, before)
+                            raise
                 except Exception as e:
                     logger.error(f"Tuning failed: {e}", exc_info=True)
                     tr = self.web_app.state.appstate.tuning_results.get(experiment_name)
@@ -2249,6 +2279,9 @@ class MLForecastLabApp:
             async def _tune_all_trigger(experiment_name: str,
                                         n_trials: int = 30,
                                         strategy: str = "tpe"):
+                # v2.61.0: one of the experiment's jobs for Stop Training:
+                # the sweep tunes this experiment's models only.
+                self._track_ui_job(experiment_name, "Tune all")
                 await self.load_config()
                 exp_cfg = next(
                     (c for c in self.config.experiments if c.name == experiment_name),
@@ -2274,9 +2307,17 @@ class MLForecastLabApp:
                         # interleave between models rather than waiting
                         # hours for the full tune-all to finish.
                         async with self._training_lock:
-                            await self._run_tuning(
-                                experiment_name, m_name, n_trials, strategy, None,
-                            )
+                            results = self.web_app.state.appstate.tuning_results
+                            before = results.get(experiment_name)
+                            try:
+                                await self._run_tuning(
+                                    experiment_name, m_name, n_trials, strategy, None,
+                                )
+                            except asyncio.CancelledError:
+                                # The sweep ends here: the models already
+                                # tuned stay in tune_all_results.
+                                self._mark_stopped_result(results, experiment_name, before)
+                                raise
                     except Exception as e:
                         logger.error("tune-all: %s/%s failed: %s",
                                      experiment_name, m_name, e, exc_info=True)
@@ -2310,6 +2351,11 @@ class MLForecastLabApp:
             # straight to _retrain_and_cache rather than _retrain_single
             # (which also has a lab-mode branch that runs a benchmark).
             async def _retrain_trigger(experiment_name: str):
+                # v2.61.0: one of the experiment's jobs for Stop Training.
+                # Cancelling it leaves the cached model as it was: this
+                # path never clears it (replace-target drops the stale
+                # one itself before it starts the retrain).
+                self._track_ui_job(experiment_name, "retrain")
                 # Re-read config so any YAML edits applied just before this
                 # call are picked up before the retrain runs.
                 await self.load_config()
@@ -2410,29 +2456,115 @@ class MLForecastLabApp:
         except Exception as e:
             logger.error(f"Failed to start web server: {e}", exc_info=True)
 
-    async def _stop_training(self, experiment_name: str) -> bool:
-        """Stop every live training job of one experiment (Stop Training).
+    def _new_cancel_event(self, experiment_name: str) -> threading.Event:
+        """A fresh cooperative cancel flag for one training run (audit F10).
 
-        Two jobs can be live for the same experiment at once: a scheduled
-        retrain in ``_running_tasks`` (which, for a lab experiment, is a
-        benchmark) holding ``_training_lock``, and a UI benchmark in
-        ``appstate._pipeline_tasks`` waiting on that lock.
-
-        v2.61.0: only one of them was cancelled, the scheduled one first,
-        so the lock passed to the benchmark the user had just stopped and
-        it ran. Every task is now cancelled before any is awaited, so a
-        task waiting on the lock gets its CancelledError before the lock is
-        released and never starts.
-
-        Returns True when anything was cancelled.
+        v2.61.0: paired with the task the run is in, so Stop Training sets
+        it only when it cancels that task. A job Stop leaves alone (another
+        experiment's, or a run in a task Stop does not track) is never
+        aborted at its next epoch while its coroutine carries on. A task
+        keeps the flag of its newest run; finished tasks' pairs are dropped
+        here.
         """
-        # Set the cooperative cancel flag FIRST: cancelling the asyncio
-        # task only abandons the coroutine — the executor thread running
-        # model.fit keeps the CPU saturated until it checks this flag
-        # (audit F10).
-        ev = self._cancel_events.get(experiment_name)
-        if ev is not None:
-            ev.set()
+        ev = threading.Event()
+        task = asyncio.current_task()
+        pairs = [
+            (t, e) for t, e in self._cancel_events.get(experiment_name, [])
+            if t is not None and t is not task and not t.done()
+        ]
+        pairs.append((task, ev))
+        self._cancel_events[experiment_name] = pairs
+        return ev
+
+    def _track_ui_job(self, experiment_name: str, label: str) -> None:
+        """Register the running task as one of *experiment_name*'s jobs
+        started from the web UI, so Stop Training cancels it (v2.61.0).
+
+        Called first thing in the callbacks the routes spawn, so a job
+        still waiting on ``load_config`` or ``_training_lock`` is reached
+        too. The done-callback removes this task's entry only.
+        """
+        task = asyncio.current_task()
+        if task is None:
+            return
+        jobs = self._ui_jobs.setdefault(experiment_name, {})
+        if task in jobs:
+            return
+        jobs[task] = label
+
+        def _drop(t, name=experiment_name):
+            mine = self._ui_jobs.get(name)
+            if mine is not None:
+                mine.pop(t, None)
+                if not mine:
+                    self._ui_jobs.pop(name, None)
+
+        task.add_done_callback(_drop)
+
+    @staticmethod
+    def _mark_stopped_result(results: dict, experiment_name: str, before) -> None:
+        """v2.61.0: mark the tuning or covariate-analysis result a cancelled
+        run created as failed. Left "running", its route refused every
+        later run (409) and the tab kept its progress view until a
+        restart. *before* is the result held when the run started; a run
+        cancelled before it made its own leaves that one alone.
+        """
+        cur = results.get(experiment_name)
+        if cur is None or cur is before or cur.status != "running":
+            return
+        cur.status = "failed"
+        if hasattr(cur, "error_message"):
+            cur.error_message = "Stopped with Stop Training"
+
+    @staticmethod
+    def _job_list(labels) -> str:
+        """``a``, ``a and b``, ``a, b and c``; a repeated job as ``retrain (2)``."""
+        counts: dict = {}
+        for label in labels:
+            counts[label] = counts.get(label, 0) + 1
+        names = [lb if n == 1 else f"{lb} ({n})" for lb, n in counts.items()]
+        if len(names) == 1:
+            return names[0]
+        return ", ".join(names[:-1]) + " and " + names[-1]
+
+    async def _stop_training(self, experiment_name: str) -> bool:
+        """Stop every training job of one experiment (Stop Training).
+
+        The experiment's jobs, whatever started them:
+
+        - a scheduled retrain in ``_running_tasks`` (for a lab experiment,
+          a benchmark), run while ``_retrain_queue_consumer`` holds
+          ``_training_lock``;
+        - a scheduled retrain the consumer has taken off the queue and
+          holds while it waits on that lock (``_retrain_waiting``). It has
+          no task yet, so it is marked stopped, and the consumer skips it
+          once it gets the lock;
+        - a UI benchmark pipeline in ``appstate._pipeline_tasks``;
+        - the jobs started from the web UI (``_ui_jobs``): Retrain and the
+          routes that retrain (promote, apply tuning, apply covariate best,
+          toggle mode, replace target), tuning, Tune all and covariate
+          analysis.
+
+        Any of them can hold the lock while others wait on it, in either
+        order: X's scheduled retrain running with X's UI benchmark
+        waiting, or X's UI benchmark running with X's scheduled retrain
+        waiting. v2.61.0: only one task was cancelled, the scheduled one
+        first, so the lock passed to the benchmark the user had just
+        stopped and it ran; in the other order the waiting scheduled run
+        was not visible at all and started right after Stop. Every task is
+        now cancelled before any is awaited, so a task waiting on the lock
+        gets its CancelledError before the lock is released and never
+        starts.
+
+        Only the cooperative cancel flags of the runs in the tasks being
+        cancelled are set; a job Stop leaves alone (another experiment's,
+        or a run in a task none of these registries holds) carries on
+        unharmed. A scheduled retrain still in ``_retrain_queue`` is left
+        there: it has not started, and dropping it would skip a whole
+        retrain period.
+
+        Returns True when anything was cancelled or marked stopped.
+        """
         appstate = self.web_app.state.appstate if self.web_app is not None else None
         candidates = [("scheduled retrain", self._running_tasks.get(experiment_name))]
         if appstate is not None:
@@ -2440,6 +2572,10 @@ class MLForecastLabApp:
                 "benchmark pipeline",
                 getattr(appstate, "_pipeline_tasks", {}).get(experiment_name),
             ))
+        candidates.extend(
+            (label, task)
+            for task, label in list(self._ui_jobs.get(experiment_name, {}).items())
+        )
         live: list = []
         for label, task in candidates:
             if task is None or task.done():
@@ -2447,8 +2583,23 @@ class MLForecastLabApp:
             if any(task is t for _, t in live):
                 continue
             live.append((label, task))
-        if not live:
+        labels = [label for label, _ in live]
+        # v2.61.0: the consumer's in-hand entry. No await between this and
+        # the cancels below, so the consumer cannot start it meanwhile.
+        waiting = self._retrain_waiting
+        if (waiting is not None and waiting["name"] == experiment_name
+                and not waiting["stopped"]):
+            waiting["stopped"] = True
+            labels.append("waiting scheduled retrain")
+        if not labels:
             return False
+        # Set the cooperative cancel flags FIRST: cancelling the asyncio
+        # task only abandons the coroutine — the executor thread running
+        # model.fit keeps the CPU saturated until it checks its flag
+        # (audit F10). v2.61.0: only the flags of the tasks cancelled here.
+        for task, ev in self._cancel_events.get(experiment_name, []):
+            if any(task is t for _, t in live):
+                ev.set()
         for _, task in live:
             task.cancel()
         for _, task in live:
@@ -2470,8 +2621,7 @@ class MLForecastLabApp:
         except Exception:
             pass
         logger.info(
-            f"Cancelled training for {experiment_name}: "
-            f"{' and '.join(label for label, _ in live)}"
+            f"Cancelled training for {experiment_name}: {self._job_list(labels)}"
         )
         return True
 
@@ -5220,9 +5370,9 @@ class MLForecastLabApp:
         completed_models = {}
         rankings = {}
 
-        # Fresh cooperative-cancel flag for this run (audit F10).
-        cancel_ev = threading.Event()
-        self._cancel_events[exp_cfg.name] = cancel_ev
+        # Fresh cooperative-cancel flag for this run (audit F10), tied to
+        # this task so only a Stop that cancels it sets it (v2.61.0).
+        cancel_ev = self._new_cancel_event(exp_cfg.name)
 
         # v2.41.0 (audit F8): build the SAME future-known feature frame
         # production training uses (_retrain_and_cache) and pass it into
@@ -6685,6 +6835,15 @@ class MLForecastLabApp:
         """Retrain a single experiment (per-experiment timer)."""
         self._update_running = True
         cleared_entry = None
+
+        def _keep_previous():
+            if cleared_entry is not None and exp_cfg.name not in self._cached_models:
+                self._cached_models[exp_cfg.name] = cleared_entry
+                logger.warning(
+                    f"  Keeping the previous {cleared_entry.get('model_name')} "
+                    f"for {exp_cfg.name} until a retrain succeeds"
+                )
+
         try:
             # Invalidate stale cache when the production model changes.
             # Without this, intermediate forecast cycles between config
@@ -6775,12 +6934,7 @@ class MLForecastLabApp:
             logger.error(f"Retrain failed for {exp_cfg.name}: {e}", exc_info=True)
             # v2.52.7: a failed replacement must not leave the experiment
             # with no model to forecast with until the next retrain.
-            if cleared_entry is not None and exp_cfg.name not in self._cached_models:
-                self._cached_models[exp_cfg.name] = cleared_entry
-                logger.warning(
-                    f"  Keeping the previous {cleared_entry.get('model_name')} "
-                    f"for {exp_cfg.name} until a retrain succeeds"
-                )
+            _keep_previous()
             # v2.52.7: HA unreachable (Core restarting, or the app started
             # first) — retry within minutes, not after retrain_every_hours.
             if _ha_unavailable(e):
@@ -6801,6 +6955,12 @@ class MLForecastLabApp:
                 if status:
                     status.last_benchmark_status = "failed"
                     status.last_error = str(e)
+        except asyncio.CancelledError:
+            # v2.61.0: nor a cancelled one. Stop Training cancels this task,
+            # and CancelledError is not an Exception, so the guard above
+            # missed it: forecasts stopped until the next scheduled retrain.
+            _keep_previous()
+            raise
         finally:
             self._update_running = False
 
@@ -6816,19 +6976,38 @@ class MLForecastLabApp:
                 if exp_cfg.name in self._running_tasks:
                     self._retrain_queue.task_done()
                     continue
-                # Acquire global lock so retrains and benchmarks never overlap
-                async with self._training_lock:
-                    task = asyncio.create_task(self._retrain_single(exp_cfg))
-                    self._running_tasks[exp_cfg.name] = task
-                    task.add_done_callback(
-                        lambda t, n=exp_cfg.name: self._running_tasks.pop(n, None)
-                    )
-                    try:
-                        await task
-                    except asyncio.CancelledError:
-                        logger.info(f"Retrain for {exp_cfg.name} was cancelled")
-                    except Exception:
-                        pass
+                # v2.61.0: this entry is off the queue and has no task until
+                # the lock is ours, so Stop Training could not see it and it
+                # started right after a Stop of the job it waited behind.
+                # Recorded with no await since get(), so Stop can mark it.
+                waiting = {"name": exp_cfg.name, "stopped": False}
+                self._retrain_waiting = waiting
+                try:
+                    # Acquire global lock so retrains and benchmarks never overlap
+                    async with self._training_lock:
+                        if self._retrain_waiting is waiting:
+                            self._retrain_waiting = None
+                        if waiting["stopped"]:
+                            logger.info(
+                                f"Scheduled retrain for {exp_cfg.name} skipped: "
+                                f"Stop Training was used while it waited for "
+                                f"the training lock"
+                            )
+                        else:
+                            task = asyncio.create_task(self._retrain_single(exp_cfg))
+                            self._running_tasks[exp_cfg.name] = task
+                            task.add_done_callback(
+                                lambda t, n=exp_cfg.name: self._running_tasks.pop(n, None)
+                            )
+                            try:
+                                await task
+                            except asyncio.CancelledError:
+                                logger.info(f"Retrain for {exp_cfg.name} was cancelled")
+                            except Exception:
+                                pass
+                finally:
+                    if self._retrain_waiting is waiting:
+                        self._retrain_waiting = None
                 self._retrain_queue.task_done()
         finally:
             self._retrain_consumer_running = False
@@ -7319,9 +7498,9 @@ class MLForecastLabApp:
 
         # Cooperative cancel flag (audit F10) — checked by the epoch
         # callback below so stop-training can halt the executor thread
-        # at the next epoch boundary, not just abandon it.
-        _cancel_ev = threading.Event()
-        self._cancel_events[exp_cfg.name] = _cancel_ev
+        # at the next epoch boundary, not just abandon it. v2.61.0: tied to
+        # this task, so only a Stop that cancels it sets it.
+        _cancel_ev = self._new_cancel_event(exp_cfg.name)
 
         def _cancel_cb(**_kw):
             if _cancel_ev.is_set():
@@ -10015,6 +10194,15 @@ class MLForecastLabApp:
         searched_on = {"basis": None, "metric": None}
         _tz = getattr(self.config, "timezone", None) or None
 
+        # v2.61.0: cooperative cancel flag for the study's executor thread
+        # (audit F10). Stop Training sets it when it cancels this task; the
+        # thread then stops at the next fold or epoch and starts no further
+        # trial, rather than tuning on outside the training lock until
+        # n_trials or the study timeout. A stopped trial is not recorded;
+        # the baseline fit reads it too.
+        from ml_forecast_lab.models.base import TrainingCancelled
+        cancel_ev = self._new_cancel_event(experiment_name)
+
         def _evaluate(params, search_):
             """Fit one parameter set on the search fold. Returns its
             one-step metrics (empty when the fit failed in the fold) and,
@@ -10033,6 +10221,7 @@ class MLForecastLabApp:
                     future_features_df=tuning_future_features_df,
                     window_frame=search_["window_frame"],
                     window_label_mask=search_["window_label_mask"],
+                    cancel_event=cancel_ev,
                 )
                 metrics = dict(result.metrics)
                 published = None
@@ -10178,8 +10367,13 @@ class MLForecastLabApp:
         # Leaves headroom for the OS, HA core, and other addon processes.
         MEM_FLOOR_MB = 256
 
+
         def objective(trial):
             t_start = _time.time()
+
+            if cancel_ev.is_set():
+                trial.study.stop()
+                return float("inf")
 
             # --- Memory pressure check BEFORE starting a new trial ---
             avail = _get_available_mb()
@@ -10226,12 +10420,21 @@ class MLForecastLabApp:
                 mase = run["metrics"].get("mase", float("inf"))
                 value = _searched_value(run)
                 status = "completed"
+            except TrainingCancelled:
+                trial.study.stop()
+                return float("inf")
             except Exception as e:
                 logger.warning(f"  Trial {trial.number} failed: {e}", exc_info=True)
                 mae = float("inf")
                 rmse = float("inf")
                 mase = float("inf")
                 status = "failed"
+
+            # v2.61.0: a fit that finished after Stop (no epoch check
+            # left to reach) is not recorded either.
+            if cancel_ev.is_set():
+                trial.study.stop()
+                return float("inf")
 
             # Optuna minimises the study's score directly so tuning, model
             # selection, and the leaderboard agree on what "better" means.
@@ -10638,6 +10841,19 @@ class MLForecastLabApp:
         results = {}
         completed = 0
 
+        # v2.61.0: cooperative cancel flag (audit F10). Stop Training sets it
+        # when it cancels this task, so a cell's fit in the executor stops
+        # at its next epoch or boosting round instead of finishing outside
+        # the training lock. The callbacks only report progress otherwise.
+        from ml_forecast_lab.models.base import TrainingCancelled
+        cancel_ev = self._new_cancel_event(exp_cfg.name)
+
+        def _cancel_cb(**_kw):
+            if cancel_ev.is_set():
+                raise TrainingCancelled(
+                    f"{exp_cfg.name}: covariate analysis cancelled via stop-training"
+                )
+
         # Engineered feature columns to exclude when picking covariates for
         # the neural sequence builder (these go in as separate channels via
         # add_temporal=True or as derived features inside the network).
@@ -10779,6 +10995,7 @@ class MLForecastLabApp:
                                 window_step_index=grid_step_index(
                                     _win_arm.loc[:_split_ts].index, _kept_arm,
                                 ),
+                                epoch_callback=_cancel_cb,
                             )
 
                             # Test: bridge is window_size grid rows before
@@ -10848,6 +11065,7 @@ class MLForecastLabApp:
 
                             model.fit(
                                 X_tr, y_tr_for_naive, feature_names=feature_cols,
+                                epoch_callback=_cancel_cb,
                             )
                             y_pred = model.predict(X_te)
                             y_pred_flat = y_pred.ravel() if y_pred.ndim > 1 else y_pred
