@@ -1,4 +1,4 @@
-"""v2.60.0: ``load_subtract`` sensors' history is cached like the target's.
+"""v2.61.0: ``load_subtract`` sensors' history is cached like the target's.
 
 Each subtracted sensor's whole ``days_history`` window was fetched from Home
 Assistant on every run and never kept, while the target and every covariate

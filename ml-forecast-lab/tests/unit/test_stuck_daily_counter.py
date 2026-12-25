@@ -1,4 +1,4 @@
-"""v2.60.0: a daily total that stops updating is not read as zero use.
+"""v2.61.0: a daily total that stops updating is not read as zero use.
 
 When a ``source_is_cumulative`` + ``reset_daily`` target's recorder went
 quiet, the fetch path carried its live reading forward to now. Carried past

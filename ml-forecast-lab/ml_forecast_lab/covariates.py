@@ -392,7 +392,7 @@ class CovariateResolver:
         """Raw ``[ds, value]`` state history of ``entity_id`` in
         ``[start, end]``, cached in ``table``.
 
-        v2.60.0: the covariate cache (cache-then-delta fetch, one-time
+        v2.61.0: the covariate cache (cache-then-delta fetch, one-time
         backfill of a widened window, shared retention, worker-thread DB
         calls) for callers that cache an entity under a table of their
         own — ``load_subtract`` sensors, in the bare entity table the
@@ -468,7 +468,7 @@ class CovariateResolver:
         that would block the event loop once per covariate per cycle
         (the same audit F9 reasoning the target path carries).
 
-        v2.60.0, for ``fetch_entity_history``: ``table`` replaces the
+        v2.61.0, for ``fetch_entity_history``: ``table`` replaces the
         ``cov_`` cache table; ``outcome``, when given, gets ``complete`` —
         False when HA failed and only the cached rows were served; and
         ``label`` replaces "Covariate" in the log lines. With the defaults

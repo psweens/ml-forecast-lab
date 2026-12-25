@@ -2249,7 +2249,7 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
     async def stop_training(name: str):
         """Stop an experiment's running jobs, or remove it from the queue.
 
-        v2.60.0: an experiment can be running and queued at once: queued
+        v2.61.0: an experiment can be running and queued at once: queued
         while idle, then a scheduled lab benchmark of it started. Its card
         shows Stop Training (running wins over queued), so the click now
         stops the running jobs and drops the queue entry; it used to drop

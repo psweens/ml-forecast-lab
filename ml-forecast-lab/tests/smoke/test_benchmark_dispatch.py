@@ -266,7 +266,7 @@ def test_stop_removes_a_queued_benchmark(bench):
     assert "exp_c" not in bench.ran
 
 
-# --- stop on a card that is running and queued (v2.60.0) -------------------
+# --- stop on a card that is running and queued (v2.61.0) -------------------
 #
 # An experiment can be queued while idle and then have a scheduled lab
 # benchmark of it start, which sets the running flag while the queue entry

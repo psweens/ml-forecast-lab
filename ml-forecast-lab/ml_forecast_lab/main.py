@@ -1790,7 +1790,7 @@ class MLForecastLabApp:
         # from the latest fetch. Seeds the cumulative sensor, which the raw
         # target's reading would seed with the subtracted loads included.
         self._net_today: Dict[str, dict] = {}
-        # v2.60.0: per experiment whose daily-reset target is stuck now (it
+        # v2.61.0: per experiment whose daily-reset target is stuck now (it
         # has held a nonzero reading past local midnight although it
         # normally changes soon after midnight), since when and the reading
         # it holds. Set by _fetch_and_preprocess, read by the cumulative
@@ -2334,7 +2334,7 @@ class MLForecastLabApp:
 
             self.web_app.state.appstate.retrain_callback = _retrain_trigger
 
-            # Register stop-training callback (v2.60.0: a method, so it can
+            # Register stop-training callback (v2.61.0: a method, so it can
             # be tested without starting the web server).
             self.web_app.state.appstate.stop_training_callback = self._stop_training
             self.web_app.state.appstate.history_db = self.history_db
@@ -2418,7 +2418,7 @@ class MLForecastLabApp:
         benchmark) holding ``_training_lock``, and a UI benchmark in
         ``appstate._pipeline_tasks`` waiting on that lock.
 
-        v2.60.0: only one of them was cancelled, the scheduled one first,
+        v2.61.0: only one of them was cancelled, the scheduled one first,
         so the lock passed to the benchmark the user had just stopped and
         it ran. Every task is now cancelled before any is awaited, so a
         task waiting on the lock gets its CancelledError before the lock is
@@ -2776,7 +2776,7 @@ class MLForecastLabApp:
         directly to ``apply_load_subtract``. Each series is on the same
         grid (``freq``) as the target load.
 
-        v2.60.0: each sensor's raw history is cached in SQLite like the
+        v2.61.0: each sensor's raw history is cached in SQLite like the
         target's, in the bare entity table (``safe_table_name``), and only
         the rows newer than the cache are fetched from HA. It used to be
         fetched whole from HA on every call and never kept, so the usable
@@ -2908,7 +2908,7 @@ class MLForecastLabApp:
     def _log_stuck_daily_counter(self, exp_cfg, stuck, masked: list) -> None:
         """Report the stretches a stuck daily counter was masked over.
 
-        v2.60.0: a WARNING while the counter is stuck now (its open span),
+        v2.61.0: a WARNING while the counter is stuck now (its open span),
         one INFO line for the stretches in the recorded history.
         """
         tz = self._local_tz()
@@ -3060,7 +3060,7 @@ class MLForecastLabApp:
         cumulative = bool(getattr(exp_cfg, "source_is_cumulative", False))
 
         # A sensor that failed to fetch was not subtracted: keep the seed and
-        # the table as the last complete fetch left them. v2.60.0: so is one
+        # the table as the last complete fetch left them. v2.61.0: so is one
         # served from its cache after HA failed (``incomplete``), whose rows
         # stop where the cache does.
         per_sensor = audit.get("per_sensor", [])
@@ -3504,7 +3504,7 @@ class MLForecastLabApp:
                     ent, getattr(cov, "future_value_key", None),
                 ))
 
-        # v2.60.0: each load_subtract sensor's history, cached in the bare
+        # v2.61.0: each load_subtract sensor's history, cached in the bare
         # entity table like a target's.
         for sub in (getattr(exp, "load_subtract", None) or []):
             ent = getattr(sub, "entity_id", None)
@@ -3530,7 +3530,7 @@ class MLForecastLabApp:
         far shorter, purge window, those rows are unrecoverable. Retention
         is therefore the LARGEST ``max_age`` among every experiment
         referencing the entity behind ``table``, in any role: target,
-        state-mode external forecast, covariate, or (v2.60.0)
+        state-mode external forecast, covariate, or (v2.61.0)
         ``load_subtract`` sensor.
 
         Rebuilt from the live config on each call rather than cached:
@@ -3714,11 +3714,11 @@ class MLForecastLabApp:
         # anchoring) sees a frame consistent with current wall-clock.
         # Synthetics are NOT persisted — they're regenerated from the
         # live state each cycle so a real source resumption immediately
-        # supersedes them. v2.60.0: carried past local midnight, a
+        # supersedes them. v2.61.0: carried past local midnight, a
         # reset_daily counter's nonzero reading is yesterday's total; when
         # the counter normally changes soon after midnight, the intervals
         # from that midnight are masked as unmeasured further down.
-        # v2.60.0: the recorder's own rows, before any carry-forward
+        # v2.61.0: the recorder's own rows, before any carry-forward
         # synthetics, for the stuck-daily-counter check below.
         recorder_rows = df
         guard_live_val: Optional[float] = None
@@ -3778,7 +3778,7 @@ class MLForecastLabApp:
                         f"synthetic ticks (not persisted to cache)"
                     )
 
-        # --- Stuck daily counter (v2.60.0) --------------------------------
+        # --- Stuck daily counter (v2.61.0) --------------------------------
         # A reset_daily counter that normally changes soon after local
         # midnight, and has held a nonzero reading past one, has stopped
         # reporting: the carried (or recorded-gap) intervals after that
@@ -8596,7 +8596,7 @@ class MLForecastLabApp:
                         f"starts from 0."
                     )
             elif self._stuck_daily_counter.get(exp_cfg.name):
-                # v2.60.0: the target's reading is yesterday's total, held
+                # v2.61.0: the target's reading is yesterday's total, held
                 # by a counter that has stopped reporting.
                 logger.warning(
                     f"  {exp_cfg.name}: {exp_cfg.target_entity} has not "

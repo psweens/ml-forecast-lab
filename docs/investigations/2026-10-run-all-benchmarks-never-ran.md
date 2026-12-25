@@ -92,13 +92,14 @@ behaviour checks, it fixes the repro but:
 
 ## Left on the same path (not changed)
 
-- `_stop_training_trigger` cancels only one task: it checks `_running_tasks`
-  before `_pipeline_tasks`. If a UI benchmark for X has left the queue and is
-  waiting on the training lock behind a scheduled run of X, Stop cancels the
-  scheduled run and the UI benchmark still runs. This predates v2.55.1 (Run
-  Pipeline had it), but run-all now releases the lock between experiments,
-  so a lab experiment's scheduled retrain, itself a benchmark, can land in
-  that window. The fix is to cancel both tasks when both exist.
+- *Fixed in v2.61.0* (see `2026-12-robustness-gaps.md`).
+  `_stop_training_trigger` cancelled only one task: it checked `_running_tasks`
+  before `_pipeline_tasks`. If a UI benchmark for X had left the queue and was
+  waiting on the training lock behind a scheduled run of X, Stop cancelled the
+  scheduled run and the UI benchmark still ran. This predated v2.55.1 (Run
+  Pipeline had it), but run-all releases the lock between experiments, so a
+  lab experiment's scheduled retrain, itself a benchmark, could land in that
+  window. `_stop_training` now cancels both.
 - When the experiment has gone from `mlfl.yaml`, a queued run is still a
   no-op beyond the log line: no Training event and no lifecycle sensor.
 - `delete_experiment_route` does not discard the name from

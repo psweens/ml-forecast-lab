@@ -1,5 +1,51 @@
 # Changelog
 
+## 2.61.0
+
+### Fixed
+
+**Experiments that subtract other sensors can use all of their history.**
+
+- The sensors listed under `load_subtract` were read from Home Assistant's
+  recorder on every run and never saved by the app, so these experiments
+  could use only as much history as the recorder keeps (10 days by default).
+- Older intervals were left out of training with `on_missing: drop`, or
+  trained on with nothing taken off with `on_missing: zero`.
+- The app now saves those sensors' history as it does the target's, and a
+  sensor that another experiment forecasts uses that experiment's history.
+- History the recorder has already deleted can't be recovered, so the
+  usable window grows back by a day each day after you update.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-robustness-gaps.md)
+
+**A daily total that stops updating is no longer read as zero use.**
+
+- When a sensor that resets at midnight stopped updating, the app carried
+  its last reading into the next day. Every interval after midnight then
+  counted as zero use, and the cumulative forecast started from yesterday's
+  total.
+- This affected experiments with `source_is_cumulative` and `reset_daily`
+  whose sensor stalled across midnight.
+- If the sensor normally updates within an hour of midnight, the time from
+  midnight until it updates again is now left out of training, the
+  cumulative forecast starts from 0, and the log says the sensor has
+  probably stopped reporting.
+- Sensors that only report their reset with the day's first use, such as
+  some hot-water and boiler meters, work as before.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-robustness-gaps.md)
+
+**Stop Training stops the run you meant to stop.**
+
+- If a scheduled retrain of the same experiment was running, **Stop
+  Training** stopped that instead, and the benchmark you had started then
+  ran anyway.
+- If a scheduled benchmark started while the experiment was waiting in the
+  queue, **Stop Training** only took it out of the queue and the benchmark
+  carried on.
+- **Stop Training** now stops the run in progress and any benchmark of
+  that experiment waiting to start. Clicking **Queued (#n)** still only
+  takes it out of the queue.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-robustness-gaps.md)
+
 ## 2.62.0
 
 **After updating:** run a benchmark again. This release corrects how

@@ -445,7 +445,7 @@ def cumulative_to_interval(
     return diffs_adj.astype('float64')
 
 
-# v2.60.0: a daily counter (source_is_cumulative + reset_daily) that has
+# v2.61.0: a daily counter (source_is_cumulative + reset_daily) that has
 # held a nonzero reading past local midnight is stuck, not quiet, but only if
 # its own history shows it normally changes soon after midnight: some healthy
 # counters report the reset only with the day's first use, hours later. A
@@ -515,7 +515,7 @@ def find_stuck_daily_counter(
 ) -> StuckCounterReport:
     """Spans in which a daily-reset counter was stuck rather than quiet.
 
-    v2.60.0. HA records a state only when it changes, so a counter that logs
+    v2.61.0. HA records a state only when it changes, so a counter that logs
     nothing for hours is normally just idle, and the fetch path carries its
     last reading forward. A ``reset_daily`` counter holding a nonzero
     reading past local midnight is different when the counter normally
@@ -619,7 +619,7 @@ def mask_stuck_spans(
 ) -> Tuple[pd.Series, List[int]]:
     """Set the grid bins inside each stuck span to NaN (unmeasured).
 
-    v2.60.0. A bin ``b`` is masked when ``b >= start`` and, for a closed
+    v2.61.0. A bin ``b`` is masked when ``b >= start`` and, for a closed
     span, ``b`` is before the bin holding the change that ended it: a bin
     that straddles the midnight keeps its value, and so does the bin the
     change is recorded in. Returns the series and the bins masked per span.
