@@ -1,13 +1,15 @@
 # Statistical-validity audit (v2.59.0, 2026-12)
 
-**Status:** Open. Findings 1, 2 and 10 to 14 were fixed in v2.60.0
-([bands and published totals](2026-12-bands-and-published-totals.md)),
-findings 5 to 8 and 15 to 24 in v2.62.0
-([benchmark and tuning](2026-12-benchmark-and-tuning.md)) and findings 3,
-4, 9 and 26 to 31 in v2.64.0
-([what the models are trained on](2026-12-model-inputs.md)); the rest (25
-and 32 to 38) are pinned by failing tests and unfixed. Each open finding
-names a fix direction, not a design.
+**Status:** Closed. All 38 findings are fixed: 1, 2 and 10 to 14 in v2.60.0
+([bands and published totals](2026-12-bands-and-published-totals.md)), 5 to
+8 and 15 to 24 in v2.62.0
+([benchmark and tuning](2026-12-benchmark-and-tuning.md)), 3, 4, 9 and 26
+to 31 in v2.64.0
+([what the models are trained on](2026-12-model-inputs.md)), and 25 and 32
+to 38 in v2.65.0
+([accuracy views, the comparison and the interval in progress](2026-12-accuracy-and-comparison.md)).
+The fix directions below are as written at the time of the audit; the
+linked notes record what was built.
 
 The audit looked for defects that raise no error but make a forecast, band,
 accuracy figure or benchmark ranking wrong. It covered leakage, cumulative
@@ -15,13 +17,14 @@ versus interval handling, conformal coverage, backtest splits, metrics,
 baselines, and parity between benchmark, training and inference.
 
 The pinning tests are `ml-forecast-lab/tests/unit/test_audit_*.py`. Each states
-the correct behaviour and is marked `xfail(strict=True, raises=AssertionError)`,
-so the suite passes while the defect exists and fails once it is fixed; remove
-the marker in the same change as the fix. To see the failures:
+the correct behaviour and was marked `xfail(strict=True, raises=AssertionError)`
+while its defect existed, so the suite passed then and failed once the defect
+was fixed; each marker was removed in the same change as its fix, and none is
+left. The tests now run as ordinary regression tests:
 
 ```bash
 cd ml-forecast-lab/
-python -m pytest tests/unit/test_audit_baselines.py --runxfail -v
+python -m pytest tests/unit/test_audit_baselines.py -v
 ```
 
 Every test was also run against a small trial fix for its own defect, and passes
@@ -314,6 +317,8 @@ On short history the first test fold can leave a neural network nothing to train
 
 ### 25. Interval in progress as a model input (medium)
 
+**Fixed in v2.65.0.** See [accuracy views, the comparison and the interval in progress](2026-12-accuracy-and-comparison.md).
+
 For energy counters, a forecast issued part-way through an interval treats the use so far as that interval's full use. The value forecast for the next interval comes out too low; the rest of the day is barely affected.
 
 - **Measured:** Simulated house counter, 30 min, 240 issue times spread evenly over the interval: next-interval forecast biased by -31% of mean use (LightGBM) and -16% (NLinear), -58% and -60% when issued in the first 5 minutes. In a separate 60-issue-time run, 24-hour error changed by at most 1.2%.
@@ -391,6 +396,8 @@ When a daily energy counter is subtracted from a power target, the app takes ene
 
 ### 32. Timezone of the end-of-today total (medium)
 
+**Fixed in v2.65.0.** See [accuracy views, the comparison and the interval in progress](2026-12-accuracy-and-comparison.md).
+
 The end-of-today total ends the day at midnight in the app's own timezone setting, which ships as UTC. If the user never set it, the day is cut at the wrong hour, although the app has read Home Assistant's timezone and could use it or warn.
 
 - **Measured:** Exact forecast, true total 10.1 kWh, setting left at UTC: Sydney shows 3.6 before 11:00 and 13.6 after; Los Angeles 5.0 until late afternoon, then 15.0; Berlin and summer London 10.3, but 0.2 in the first hour after midnight. With the zone set: 10.0-10.1 throughout.
@@ -399,6 +406,8 @@ The end-of-today total ends the day at midnight in the app's own timezone settin
 - **Tests:** `test_audit_totals_and_accuracy.py::TestEndOfTodayInHomeAssistantsZone::test_default_timezone_ends_the_day_at_local_midnight_or_warns`
 
 ### 33. Clock changes in daily cumulative accuracy (medium)
+
+**Fixed in v2.65.0.** See [accuracy views, the comparison and the interval in progress](2026-12-accuracy-and-comparison.md).
 
 The Daily cumulative accuracy view cuts every past day with today's clock offset. After the clocks go back, each earlier day's final reading is taken just after the counter has reset, so a good forecast looks badly wrong for up to a month.
 
@@ -409,6 +418,8 @@ The Daily cumulative accuracy view cuts every past day with today's clock offset
 
 ### 34. Quiet counters in daily cumulative accuracy (medium)
 
+**Fixed in v2.65.0.** See [accuracy views, the comparison and the interval in progress](2026-12-accuracy-and-comparison.md).
+
 The Daily cumulative accuracy view assumes nothing has been used today when the counter logged no reading in the interval the forecast was issued in, and it skips quiet target intervals. Counters that move rarely therefore show large errors for a good forecast, or no end-of-day figure at all.
 
 - **Measured:** Exact forecasts on a 10.2 kWh/day hot-water counter with 78 % quiet intervals: error 3.19 kWh one hour ahead and zero end-of-day samples. A house counter in 0.5 kWh steps: end-of-day error 2.94 kWh; in 0.1 kWh steps: 0.05 kWh.
@@ -417,6 +428,8 @@ The Daily cumulative accuracy view assumes nothing has been used today when the 
 - **Tests:** `test_audit_totals_and_accuracy.py::TestDailyRunningTotalAccuracy::test_quiet_counter_has_an_end_of_day_error`, `test_audit_totals_and_accuracy.py::TestDailyRunningTotalAccuracy::test_quiet_counter_scores_an_exact_forecast_at_zero`, `test_audit_totals_and_accuracy.py::TestDailyRunningTotalAccuracy::test_reset_inside_the_last_bin_of_the_day`
 
 ### 35. Winter solar forecast taken for a running total (medium)
+
+**Fixed in v2.65.0.** See [accuracy views, the comparison and the interval in progress](2026-12-accuracy-and-comparison.md).
 
 In midwinter the Forecast Comparison mistakes a solar forecast given in kWh per interval for a running total, because most intervals are night zeros. It then differences the values, so a perfect external forecast scores worse than a poor app forecast.
 
@@ -427,6 +440,8 @@ In midwinter the Forecast Comparison mistakes a solar forecast given in kWh per 
 
 ### 36. Comparison actuals for counters (medium)
 
+**Fixed in v2.65.0.** See [accuracy views, the comparison and the interval in progress](2026-12-accuracy-and-comparison.md).
+
 For running-total sensors, the Forecast Comparison drops the use recorded after a quiet interval and in the reset interval. Its actuals are too low, so an exact forecast appears to read high in the running-total view.
 
 - **Measured:** Exact forecasts: a 9.7 kWh/day hot-water counter showed only 7.1 kWh/day of actual use and a +1.24 kWh running-total error; a house counter in 0.5 kWh steps 3.1 of 10.1 kWh/day and +3.73; in 0.1 kWh steps 9.9 of 10.1 and +0.15.
@@ -436,6 +451,8 @@ For running-total sensors, the Forecast Comparison drops the use recorded after 
 
 ### 37. Comparison actuals for power (medium)
 
+**Fixed in v2.65.0.** See [accuracy views, the comparison and the interval in progress](2026-12-accuracy-and-comparison.md).
+
 The Forecast Comparison checks power forecasts against the last reading in each interval, while the models are trained on, and the accuracy tab uses, the interval average. Variation inside the interval is counted as forecast error for every forecaster.
 
 - **Measured:** A perfect forecast of a household power sensor (mean 0.43 kW, 1-minute readings, 30-minute grid) scored an error of 0.23 kW, against 0.00 on the accuracy tab. Two forecasts whose true errors are 0.083 and 0.171 kW were reported as 0.25 and 0.30.
@@ -444,6 +461,8 @@ The Forecast Comparison checks power forecasts against the last reading in each 
 - **Tests:** `test_audit_totals_and_accuracy.py::TestComparisonOnAPowerTarget::test_forecast_of_the_bin_mean_has_no_error`
 
 ### 38. Typical demand baseline (medium)
+
+**Fixed in v2.65.0.** See [accuracy views, the comparison and the interval in progress](2026-12-accuracy-and-comparison.md).
 
 On the accuracy tab, the 'typical demand' that errors are divided by averages the sensor's raw log entries, not its intervals. Sensors that log more often when active get too high a typical value, so '% of typical' and the Good/Fair/Poor rating look better than they are.
 
@@ -463,7 +482,9 @@ Found while checking the entries above and looked at once.
   exceed the violation limit and stop the run instead.
 - Daily cumulative accuracy (`db.py:1655`, `db.py:1660`) compares a day's use
   with the raw meter level when `source_is_cumulative` is set and `reset_daily`
-  is not: 6,203 kWh of error 12 hours ahead for an exact forecast.
+  is not: 6,203 kWh of error 12 hours ahead for an exact forecast. Fixed in
+  v2.65.0 with finding 34: the day's total is summed from the use per
+  interval, whatever the meter reads.
 - Forecast Comparison's running-total view (`db.py:4228`) starts each day at UTC
   midnight whatever the local offset.
 - The headline coverage figure (`db.py:2515`, pinned to the current model version

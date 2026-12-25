@@ -232,6 +232,13 @@ Example:
   (`db._materialise_held_state_grid`) is built by the same rule with the same
   `gap_max_minutes`. Change one and the other must follow, or accuracy figures and bands are
   measured against a different quantity from the one the model was trained on.
+- Every reader of per-interval actuals (both Forecast Accuracy views, the Forecast Comparison,
+  the "typical" figure) takes them from `db._materialise_actuals_grid`; none builds its own
+  from raw readings. The interval still filling is drawn where a chart needs it and never
+  scored (v2.65.0).
+- A counter's interval in progress is completed at inference only (`_interval_in_progress`,
+  `_complete_interval`): it never changes a training frame, the forecast's anchor or its first
+  target, and it takes its issue time from `now` so a replay bundle reproduces it.
 - Labels are never imputed anywhere — training, scoring, conformal calibration, or window
   targets (windows whose horizon labels are unmeasured are dropped, not filled).
 - The inference-time indicator set is **pinned from the model cache** (`missing_indicators`),

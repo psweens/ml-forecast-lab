@@ -1796,11 +1796,11 @@
              cumulative source that's the per-bin delta (increment), for
              an instantaneous source it's the raw value. "Daily
              cumulative" scores the running daily total: it seeds the
-             cumulative at issued_at with the actual-so-far, sums the
-             per-interval predictions within each day (resetting at local
-             midnight), and compares against the actual running total —
-             read straight from the sensor for cumulative sources, or
-             built by summing per-interval actuals for instantaneous ones.
+             cumulative with the actual total just before the forecast's
+             first interval of the day, sums the per-interval predictions
+             within each day (resetting at local midnight), and compares
+             against the actual running total, built by summing
+             per-interval actuals for every kind of source (v2.65.0).
              Both sides land in the same space, answering "how close is
              the predicted day-so-far to the actual day-so-far". -->
         <div class="acc-control" id="accuracy-mode-wrapper" style="display:none;">
@@ -1809,7 +1809,7 @@
                 <button type="button" id="accuracy-mode-increment" class="toggle-btn active" onclick="setAccuracyMode('per_interval')" style="padding:0.35rem 0.75rem;background:var(--accent-secondary);color:#fff;border:none;cursor:pointer;font-size:0.85rem;">Per-interval demand</button>
                 <button type="button" id="accuracy-mode-daily-cumulative" class="toggle-btn" onclick="setAccuracyMode('daily_cumulative')" style="padding:0.35rem 0.75rem;background:transparent;color:var(--text-secondary);border:none;cursor:pointer;font-size:0.85rem;">Daily cumulative</button>
             </div>
-            <span class="info-tip">?<span class="tip-text"><b>Per-interval demand</b>: each bin's predicted value vs the actual for that bin — for a cumulative source this is the per-interval demand <code>value[t] − value[t−1]</code>, for an instantaneous source it's the value itself. Comparable across times of day. <b>Daily cumulative</b>: sums per-interval predictions within each day (anchored to the actual-so-far at issuance, resetting at local midnight) and compares against the actual running daily total — i.e. accuracy of the running daily total. Errors integrate over the horizon, so the lead-time chart slopes upward; the "End-of-day" tile shows the single most useful number for daily-total forecasting.</span></span>
+            <span class="info-tip">?<span class="tip-text"><b>Per-interval demand</b>: each bin's predicted value vs the actual for that bin — for a cumulative source this is the per-interval demand <code>value[t] − value[t−1]</code>, for an instantaneous source it's the value itself. Comparable across times of day. <b>Daily cumulative</b>: sums per-interval predictions within each day (starting from the day's actual total just before the forecast's first interval, resetting at midnight in Home Assistant's time zone) and compares against the actual running daily total, itself the sum of the per-interval actuals since midnight — i.e. accuracy of the running daily total. A day whose history does not start at midnight is left out. Errors integrate over the horizon, so the lead-time chart slopes upward; the "End-of-day" tile shows the single most useful number for daily-total forecasting.</span></span>
         </div>
         <div class="acc-control" id="acc-tz-wrapper">
             <label for="accuracy-tz">Times in:</label>
@@ -1889,7 +1889,7 @@
         <div id="accuracy-eod-card" class="settings-group" style="display:none;">
             <h3 class="settings-group-title">
                 End-of-day total — predicted vs actual
-                <span class="info-tip">?<span class="tip-text">For each forecast cycle that covered the issuance day, compares the predicted cumulative at the LAST same-day target against the actual cumulative reading at that target. This is "how close did your forecast come to the day's running total?" — the headline number for a daily-total forecaster.</span></span>
+                <span class="info-tip">?<span class="tip-text">For each forecast cycle that covered the issuance day, compares the predicted cumulative at the LAST same-day target against the actual running total of the day at that target. This is "how close did your forecast come to the day's running total?" — the headline number for a daily-total forecaster.</span></span>
             </h3>
             <p class="rev-sentence" id="eod-sentence">—</p>
             <div class="rev-tiles">
@@ -2288,9 +2288,9 @@
                 </select>
             </div>
             <div class="exp-field">
-                <label class="field-label">Is cumulative? <span class="info-tip">?<span class="tip-text">Whether the forecast is a running total that must be differenced to per-interval demand. <b>Inherit</b> uses the target's "Cumulative source" setting.</span></span></label>
+                <label class="field-label">Is cumulative? <span class="info-tip">?<span class="tip-text">Whether the forecast is a running total that must be differenced to per-interval demand. <b>Automatic</b> decides from the forecast's own values: a running total rises between resets and hardly ever falls. A total that rises fewer than four times between resets is not recognised, so choose <b>Yes</b> for it.</span></span></label>
                 <select class="setting-input" id="ext-iscum-input">
-                    <option value="">Inherit from target</option>
+                    <option value="">Automatic</option>
                     <option value="true">Yes — cumulative</option>
                     <option value="false">No — per-interval</option>
                 </select>

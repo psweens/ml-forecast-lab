@@ -5,7 +5,7 @@ limits that remain, behind that release's CHANGELOG entries. It closes
 findings 3, 4, 9 and 26 to 31 of the
 [statistical-validity audit](2026-12-statistical-validity-audit.md).
 Finding 25 (the interval in progress as a model input) is not in this
-release; see [Not in this release](#not-in-this-release).
+release; it shipped in v2.65.0, see [Not in this release](#not-in-this-release).
 
 v2.60.0 and v2.62.0 corrected what is done with a forecast: its band, its
 totals, how it is scored and compared. This release corrects what goes in:
@@ -409,11 +409,11 @@ each tree backend and compares forecasts.
 - **Finding 25, the interval in progress.** A forecast issued part-way
   through an interval treats a counter's use so far as the whole
   interval's. The fix is at inference only and needs no retrain, so it
-  ships separately: complete the interval from the model's own forecast of
-  it, `use so far + (1 − elapsed fraction) · forecast`. Dropping the
-  partial interval removes the bias and raises next-interval error by 8%
-  to 21%; blending with the last complete interval invents bursts on an
-  intermittent load.
+  shipped separately, in v2.65.0: the interval is completed with the use
+  of the interval before it for the share still to come. Completing it
+  from the model's own forecast, the plan when this note was written,
+  measured no better and costs a second pass through the model
+  ([the measurement](2026-12-accuracy-and-comparison.md#which-completion)).
 - **CNN and LSTM forecast 17% to 20% low on a load in W and not in kW**
   (bias −17%, −19% against −1%, −1% above; this release moves neither). It
   is not one of the audit's findings. The neural losses and the

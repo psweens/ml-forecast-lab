@@ -437,13 +437,36 @@ class TestForecastAccuracyDailyCumulativeMode:
                   from the first target onward, up to and including
                   target_dt)
 
-    where ``seed = actual_cumulative_at(issued_at)`` when target_dt is
-    in the SAME local day as issued_at, otherwise ``seed = 0`` (the
-    midnight reset makes the prior day's accumulation irrelevant).
+    where ``seed`` is the actual running total at the end of the bin
+    before the forecast's first target of that day, and 0 when that bin
+    belongs to the day before (the midnight reset makes the prior day's
+    accumulation irrelevant).
 
-    Compared against ``actual_cumulative_at(target_dt)`` — which for a
-    daily-reset sensor is the raw ``_today`` reading at that moment.
+    Compared against the actual running total at target_dt. v2.65.0: that
+    total is the sum of the counter's use per bin since local midnight,
+    so it is known only for a day recorded from its first bin, and only
+    for bins that are complete. The fixtures therefore start the evening
+    before and end one reading after the last target.
     """
+
+    @staticmethod
+    def _day_from_its_start(grid_times, values, reset_at=None):
+        """The fixture's readings, preceded by the evening before and the
+        reset that opens the day, and followed by one more reading so the
+        last target's bin is complete."""
+        from datetime import timedelta as _td
+
+        midnight = reset_at or grid_times[0].replace(
+            hour=0, minute=0, second=0, microsecond=0,
+        )
+        times = [midnight - _td(minutes=30), midnight] + list(grid_times)
+        vals = [40.0, 0.0] + list(values)
+        times.append(grid_times[-1] + _td(minutes=30))
+        vals.append(values[-1])
+        return pd.DataFrame({
+            "ds": [t.strftime("%Y-%m-%dT%H:%M:%S") for t in times],
+            "value": vals,
+        })
 
     def _seed_same_day_perfect_forecast(self, db):
         """One forecast issuance entirely within a single day.
@@ -470,10 +493,9 @@ class TestForecastAccuracyDailyCumulativeMode:
         )
         grid_times = [base_day + _td(minutes=30 * i) for i in range(5)]
 
-        actuals = pd.DataFrame({
-            "ds": [t.strftime("%Y-%m-%dT%H:%M:%S") for t in grid_times],
-            "value": [5.0, 8.0, 12.0, 14.0, 18.0],
-        })
+        actuals = self._day_from_its_start(
+            grid_times, [5.0, 8.0, 12.0, 14.0, 18.0],
+        )
         db.store_history(table, actuals)
 
         issued = grid_times[0]
@@ -543,10 +565,7 @@ class TestForecastAccuracyDailyCumulativeMode:
         grid_times = [base + _td(minutes=30 * i) for i in range(5)]
         # Actual cumulative: 0, 2, 4, 6, 8 (constant +2/bin)
         actuals_vals = [0.0, 2.0, 4.0, 6.0, 8.0]
-        actuals = pd.DataFrame({
-            "ds": [t.strftime("%Y-%m-%dT%H:%M:%S") for t in grid_times],
-            "value": actuals_vals,
-        })
+        actuals = self._day_from_its_start(grid_times, actuals_vals)
         db.store_history(table, actuals)
 
         # Model predicts +3/bin (off by +1 each). Seed=0 at issuance.
@@ -589,18 +608,21 @@ class TestForecastAccuracyDailyCumulativeMode:
         reset is respected.
 
         Setup: a BST-style sensor (HA-local = UTC+1). The actual
-        ``_today`` counter sits at 30 throughout the late evening, then
-        resets to 0 at LOCAL midnight = 23:00 UTC.
+        ``_today`` counter sits at 30 throughout the late evening, resets
+        to 0 at LOCAL midnight = 23:00 UTC, and has counted 4 by 23:30
+        UTC.
 
         Forecast issued at 21:00 UTC = 22:00 local, predicting forward
         through 23:30 UTC (= 00:30 next local day):
-          - Without offset (UTC bucketing): "last same-day" target =
-            23:30 UTC. Actual at 23:30 UTC reads 0 (post-reset). The
-            End-of-day card thinks the daily total was 0, badly off.
-          - With ``day_offset_hours=1.0``: target_day for 23:30 UTC is
-            "next local day". Only 22:00 and 22:30 UTC are same-day-as-
-            issuance. The "last same-day" target is then 22:30 UTC,
-            where actual = 30 (pre-reset) — the correct daily total.
+          - Without offset (UTC bucketing): the "last same-day" target is
+            23:30 UTC. The day runs on past the counter's reset, so its
+            total is 34: yesterday's 30 and the first 4 of today.
+            (Before v2.65.0 this read the counter itself, 0 just after
+            the reset; the total is now the use since the day key's
+            midnight, whenever the counter resets.)
+          - With ``day_offset_hours=1.0``: target_day for 23:00 and 23:30
+            UTC is the next local day. The "last same-day" target is
+            then 22:30 UTC, where the day's total is 30.
         """
         from datetime import datetime as _dt, timedelta as _td
 
@@ -614,31 +636,31 @@ class TestForecastAccuracyDailyCumulativeMode:
             hour=21, minute=0, second=0, microsecond=0,
         )
         # Actuals at 21:00, 21:30, 22:00, 22:30 UTC = 30
-        # Reset at 23:00 UTC (local midnight in UTC+1)
-        # Actuals at 23:00, 23:30 UTC = 0 (post-reset, no new draws yet)
+        # Reset at 23:00 UTC (local midnight in UTC+1), 4 used by 23:30.
         grid_times = [base + _td(minutes=30 * i) for i in range(6)]
-        actual_vals = [30.0, 30.0, 30.0, 30.0, 0.0, 0.0]
-        actuals = pd.DataFrame({
-            "ds": [t.strftime("%Y-%m-%dT%H:%M:%S") for t in grid_times],
-            "value": actual_vals,
-        })
+        actual_vals = [30.0, 30.0, 30.0, 30.0, 0.0, 4.0]
+        # The local day opens with the reset at 23:00 UTC the evening
+        # before.
+        actuals = self._day_from_its_start(
+            grid_times, actual_vals,
+            reset_at=base - _td(hours=22),
+        )
         db.store_history(table, actuals)
 
-        # Forecast: zero per-interval demand (sensor was idle); predicts
-        # the cumulative will stay at 30 same-local-day, then drop to 0
-        # after reset.
+        # Forecast: nothing more used that evening, then 4 in the second
+        # half-hour after the reset.
         db.log_forecast(
             experiment="demand",
             issued_at=grid_times[0],
             targets=grid_times[1:],
-            predictions=[0.0, 0.0, 0.0, 0.0, 0.0],
+            predictions=[0.0, 0.0, 0.0, 0.0, 4.0],
             model_name="m1",
             model_version="v1",
         )
 
         # Without offset (UTC bucketing): the "last same-day" target is
-        # 23:30 UTC (in same UTC date as 21:00). Actual there is 0
-        # (post-reset). So the avg actual day-total reads ~0.
+        # 23:30 UTC (in same UTC date as 21:00), and the UTC day's total
+        # there spans the reset.
         result_utc = db.get_forecast_accuracy(
             experiment="demand", actuals_table=table,
             max_age_days=30, interval_minutes=30,
@@ -646,16 +668,15 @@ class TestForecastAccuracyDailyCumulativeMode:
         )
         eod_utc = result_utc.get("end_of_day", {})
         assert eod_utc.get("sample_count", 0) > 0
-        # UTC bucketing: avg actual is the post-reset value → near 0.
-        # (This documents the broken pre-fix behaviour.)
-        assert eod_utc["mean_actual"] == pytest.approx(0.0, abs=1e-9), (
-            f"Expected UTC bucketing to read post-reset 0; got "
+        assert eod_utc["mean_actual"] == pytest.approx(34.0, abs=1e-9), (
+            f"Expected the UTC day to run past the reset to 34; got "
             f"{eod_utc['mean_actual']}"
         )
+        assert eod_utc["mae"] == pytest.approx(0.0, abs=1e-9)
 
         # With offset = +1.0 hours: the local day "rolls over" at 23:00
         # UTC. Targets at 23:00 and 23:30 UTC are in the NEXT local
-        # day, so the "last same-day" target is 22:30 UTC. Actual at
+        # day, so the "last same-day" target is 22:30 UTC. The total at
         # 22:30 = 30 — the correct daily total.
         result_local = db.get_forecast_accuracy(
             experiment="demand", actuals_table=table,
@@ -667,9 +688,10 @@ class TestForecastAccuracyDailyCumulativeMode:
         assert eod_local.get("sample_count", 0) > 0
         assert eod_local["mean_actual"] == pytest.approx(30.0, abs=1e-9), (
             f"With day_offset_hours=1.0 the last same-day target should "
-            f"be 22:30 UTC (pre-reset, value=30), but mean_actual "
+            f"be 22:30 UTC (pre-reset, total 30), but mean_actual "
             f"reads {eod_local['mean_actual']}."
         )
+        assert eod_local["mae"] == pytest.approx(0.0, abs=1e-9)
 
     def test_daily_cumulative_cross_midnight_resets_seed(self, tmp_db):
         """A forecast issued late on day D predicting targets into day

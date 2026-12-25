@@ -3079,10 +3079,15 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
         # right after local midnight reset, making the avg actual
         # day-total read near zero. Only daily_cumulative uses it; the
         # other modes ignore the param.
+        # v2.65.0: the zone itself goes with it, so each day of the window
+        # is cut at its own midnight across a clock change; the single
+        # offset is what the query falls back to for a zone it cannot read.
         day_offset_hours: Optional[float] = None
+        day_zone: Optional[str] = None
         if evaluation_mode == "daily_cumulative":
             tz_name = app.state.appstate.ha_time_zone
             if tz_name:
+                day_zone = tz_name
                 try:
                     from zoneinfo import ZoneInfo
                     from datetime import datetime as _dt, timezone as _tz
@@ -3104,6 +3109,7 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
             model_version,
             day_offset_hours,
             bool(exp_cfg.source_is_cumulative),
+            day_zone,
         )
         result["model_name"] = model_name
         result["model_version"] = model_version

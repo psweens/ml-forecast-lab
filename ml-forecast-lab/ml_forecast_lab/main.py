@@ -642,6 +642,72 @@ def _forecast_anchor(combined, grid_index, window_frame):
     return end, window_frame
 
 
+def _interval_in_progress(exp_cfg, grid_y, last_ts, now) -> Optional[float]:
+    """The share of a counter's newest interval that has elapsed at ``now``
+    when that interval is still in progress, else None.
+
+    v2.65.0: a counter's interval holds the use recorded in it. Until the
+    interval ends that is a part of its use, and the forecast read it as
+    the whole: issued two minutes into a half-hour, the model saw the last
+    interval's use as a fifteenth of what it would be, and the forecast of
+    the next intervals dropped. ``last_ts`` is the forecast's anchor and
+    ``grid_y`` the fresh grid's target. None when the target is not
+    cumulative (a mean over part of an interval already estimates the
+    whole), when the anchor is not the grid's last row, when that row has
+    no measured use, and when the interval has ended.
+    """
+    if grid_y is None or not getattr(exp_cfg, "source_is_cumulative", False):
+        return None
+    if len(grid_y) == 0 or grid_y.index[-1] != last_ts:
+        return None
+    try:
+        if not np.isfinite(float(grid_y.iloc[-1])):
+            return None
+        now_ts = pd.Timestamp(now)
+        if now_ts.tzinfo is not None:
+            now_ts = now_ts.tz_convert("UTC").tz_localize(None)
+        elapsed = (now_ts - pd.Timestamp(last_ts)) / pd.Timedelta(
+            minutes=exp_cfg.interval_minutes
+        )
+    except Exception:
+        return None
+    if not 0.0 <= elapsed < 1.0:
+        return None
+    return float(elapsed)
+
+
+def _complete_interval(so_far, before, elapsed, log_space) -> float:
+    """A counter's interval in progress as a whole interval: the use
+    recorded so far, plus the use of the interval before it for the share
+    still to come, ``so_far + (1 - elapsed) * before``.
+
+    ``so_far``, ``before`` and the result are on the model's scale, log1p
+    of the use when ``log_space``; the sum is taken in the target's own
+    units. Steady use is recovered exactly at any point of the interval, the
+    result tends to the recorded use as the interval ends, and it is never
+    below it. A ``before`` that is not finite leaves ``so_far`` as it is.
+
+    The rest of the interval is valued at the interval before it rather
+    than at the model's own forecast of the interval: measured on simulated
+    counters the two give the same error, and this one needs no second
+    pass through the model and does not depend on how good the model is
+    one step ahead (docs/investigations/2026-12-accuracy-and-comparison.md).
+    """
+    so_far = float(so_far)
+    try:
+        before = float(before)
+    except (TypeError, ValueError):
+        return so_far
+    if not np.isfinite(before):
+        return so_far
+    share_left = 1.0 - float(elapsed)
+    if log_space:
+        measured = max(float(np.expm1(so_far)), 0.0)
+        rest = max(float(np.expm1(before)), 0.0)
+        return float(np.log1p(measured + share_left * rest))
+    return so_far + share_left * max(before, 0.0)
+
+
 def _flag_imputed_tail_covariates(window_frame, last_supervised, grid, indicators):
     """The window frame, its pinned covariate indicators raised on the rows
     after the last supervised row wherever the covariate was missing there.
@@ -2654,6 +2720,22 @@ class MLForecastLabApp:
                 if tz_name:
                     self.web_app.state.appstate.ha_time_zone = tz_name
                     logger.info(f"HA time zone: {tz_name}")
+                    if self._ha_zone_for_unset_timezone():
+                        # v2.65.0: said once per start. The end-of-today
+                        # total follows Home Assistant's zone by itself;
+                        # everything else that depends on the local day
+                        # needs the setting.
+                        logger.warning(
+                            f"timezone in mlfl.yaml is UTC, its default, but "
+                            f"Home Assistant is in {tz_name}. The end-of-today "
+                            f"total of a daily-reset sensor ends its day at "
+                            f"midnight in {tz_name} (in UTC with "
+                            f"load_subtract). Hour-of-day, day-of-week and "
+                            f"holiday features, the check for a stuck daily "
+                            f"counter and load_subtract's daily totals still "
+                            f"use UTC days. Set timezone: {tz_name} so that "
+                            f"they follow your local day too."
+                        )
             except Exception as e:
                 logger.warning(f"Could not read HA time_zone from /api/config: {e}")
 
@@ -3441,6 +3523,42 @@ class MLForecastLabApp:
     # a late reading or a carried deficit changed. A restart rewrites the
     # window once more.
     _NET_ACTUALS_REWRITE_DAYS = 2
+
+    def _ha_zone_for_unset_timezone(self) -> Optional[str]:
+        """Home Assistant's zone when the ``timezone`` setting is UTC, its
+        default, and Home Assistant is in a zone that is not UTC all year;
+        None otherwise, and before the zone has been read.
+
+        v2.65.0: a daily-reset counter resets at Home Assistant's midnight
+        whatever this setting says, so with the setting left alone the
+        end-of-today total ran to UTC midnight: hours short or long of the
+        day anywhere far from Greenwich. A setting of UTC cannot be told
+        from one never made (the Settings tab writes the default back), so
+        both count as unset.
+        """
+        configured = str(getattr(self.config, "timezone", None) or "UTC")
+        if configured.upper() not in ("UTC", "ETC/UTC", "Z"):
+            return None
+        ha_zone = getattr(
+            getattr(getattr(self.web_app, "state", None), "appstate", None),
+            "ha_time_zone", None,
+        )
+        if not ha_zone:
+            return None
+        try:
+            from zoneinfo import ZoneInfo
+            zone = ZoneInfo(str(ha_zone))
+            year = datetime.now(timezone.utc).year
+            offsets = {
+                datetime(year, month, 1, 12, tzinfo=timezone.utc)
+                .astimezone(zone).utcoffset()
+                for month in (1, 7)
+            }
+        except Exception:
+            return None
+        if offsets == {timedelta(0)}:
+            return None
+        return str(ha_zone)
 
     def _local_tz(self):
         """The configured timezone, for local-day boundaries; UTC if unset."""
@@ -9303,6 +9421,13 @@ class MLForecastLabApp:
             try:
                 from zoneinfo import ZoneInfo
                 tz_name = (self.config.timezone if self.config else None) or "UTC"
+                # v2.65.0: the day ends when the counter resets, at Home
+                # Assistant's midnight, when the setting was left at UTC.
+                # Not with load_subtract: today's use after subtraction is
+                # kept by the configured zone's day (``_local_dates``), and
+                # the seed below has to be of the same day.
+                if not getattr(exp_cfg, "load_subtract", None):
+                    tz_name = self._ha_zone_for_unset_timezone() or tz_name
                 local_tz = ZoneInfo(tz_name)
             except Exception:
                 local_tz = timezone.utc
@@ -9758,6 +9883,8 @@ class MLForecastLabApp:
         )
         _reinstated: list = []
         _fill = cache.get("covariate_fill") or {}
+        # v2.65.0: read before the fetch, so no reading it returns is later.
+        _issued_now = now if now is not None else datetime.now(timezone.utc)
         try:
             df_fresh = await self._fetch_and_preprocess(
                 exp_cfg, now=now, covariate_transforms=cov_transforms,
@@ -9867,6 +9994,29 @@ class MLForecastLabApp:
         n_lag_values = max(n_lags, steps_per_day * 2 + 1)
         lag_values = y[-n_lag_values:]
         future_periods = getattr(exp_cfg, 'future_periods', 48)
+        # v2.65.0: a counter's newest interval, when it is still in
+        # progress, reaches the model as a whole interval
+        # (_interval_in_progress, _complete_interval): in the lag buffer of
+        # the tree path and in the window of the sequence path. The
+        # forecast still starts at the interval after it. Inference only:
+        # no model is refitted. Left as recorded when the interval before
+        # it has no measured use.
+        _whole_interval = None
+        _elapsed = _interval_in_progress(
+            exp_cfg, _grid_y if used_fresh_frame else None, last_ts,
+            _issued_now,
+        )
+        if _elapsed is not None and len(_grid_y) >= 2:
+            _so_far = float(_grid_y.iloc[-1])
+            _before = float(_grid_y.iloc[-2])
+            if np.isfinite(_before):
+                _whole_interval = _complete_interval(
+                    _so_far, _before, _elapsed, bool(exp_cfg.log_transform),
+                )
+                diag["interval_in_progress"] = {
+                    "elapsed": _elapsed, "so_far": _so_far,
+                    "before": _before, "completed": _whole_interval,
+                }
 
         # Prediction: neural uses dense multi-head output, tree uses recursive
         if is_neural and 'sequence_data' in seq_kwargs:
@@ -10010,6 +10160,18 @@ class MLForecastLabApp:
             _win_src = combined
             if _fresh_window_frame is not None:
                 _win_src = _fresh_window_frame.loc[:last_ts]
+            if (
+                _whole_interval is not None
+                and _fresh_window_frame is not None
+                and len(_win_src) > 0
+                and _win_src.index[-1] == last_ts
+            ):
+                # v2.65.0: the window's newest target value, completed. On
+                # a copy: the window frame is the fresh grid's own.
+                _win_src = _win_src.copy()
+                _win_src.iloc[-1, _win_src.columns.get_loc('target')] = (
+                    _whole_interval
+                )
             seq_X_prod, ch_names_now = build_inference_window(
                 _win_src, 'target', window_size=window_size,
                 covariate_cols=raw_cov_cols if raw_cov_cols else None,
@@ -10138,6 +10300,9 @@ class MLForecastLabApp:
             lag_buffer, lag_imputed = _seed_lag_buffer(
                 _grid_y, y, last_ts, max(n_lags, steps_per_day * 2 + 1),
             )
+            if _whole_interval is not None and lag_buffer and not lag_imputed[-1]:
+                # v2.65.0: the newest lag, completed.
+                lag_buffer[-1] = _whole_interval
 
             # Last known covariate values — used as the fallback when a
             # covariate has no role=future entry (lagged-only signals)
