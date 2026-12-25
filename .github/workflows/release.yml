@@ -18,6 +18,12 @@ jobs:
         with:
           fetch-depth: 0
 
+      # On a tag push, actions/checkout re-fetches the tagged commit into
+      # refs/tags/<tag>. That replaces an annotated tag with a lightweight one,
+      # whose %(contents) is the commit message instead of the release notes.
+      - name: Restore the tag annotation
+        run: git fetch --force origin "$GITHUB_REF:$GITHUB_REF"
+
       - name: Extract version from tag
         id: version
         run: echo "version=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
