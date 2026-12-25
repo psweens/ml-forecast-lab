@@ -3250,6 +3250,7 @@ class MLForecastLabApp:
     async def _record_net_actuals(
         self, exp_cfg, net: pd.Series, now: datetime, audit: dict,
         incomplete: Optional[set] = None,
+        today_net: Optional[pd.Series] = None,
     ) -> None:
         """Keep an experiment's target after ``load_subtract``.
 
@@ -3309,9 +3310,15 @@ class MLForecastLabApp:
         if cumulative:
             now_utc = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
             today = now_utc.astimezone(tz).date()
+            # v2.61.0: ``today_net`` is the same subtraction on the series
+            # before a stuck stretch was masked (see _fetch_and_preprocess).
+            src = net
+            if today_net is not None:
+                src = pd.to_numeric(today_net, errors="coerce").astype(float)
+            src_dates = local_dates if src is net else self._local_dates(src.index)
             self._net_today[exp_cfg.name] = {
                 "date": today,
-                "value": float(net[local_dates == today].sum()),
+                "value": float(src[src_dates == today].sum()),
             }
 
         if not self.history_db:
@@ -4085,8 +4092,12 @@ class MLForecastLabApp:
             gap_max_minutes=exp_cfg.gap_max_minutes,
         )
 
+        # v2.61.0: today's use so far, for the cumulative seed under
+        # load_subtract, comes from the series before masking (see below).
+        unmasked_series = None
         if stuck is not None and stuck.spans:
             from ml_forecast_lab.preprocessing import mask_stuck_spans
+            unmasked_series = series
             series, masked = mask_stuck_spans(series, stuck.spans, freq)
             if stuck.open_since is not None:
                 self._stuck_daily_counter[exp_cfg.name] = {
@@ -4142,6 +4153,34 @@ class MLForecastLabApp:
                             f"contiguous for feature construction."
                         )
                     self._log_load_subtract_audit(exp_cfg, sub_audit)
+                    # v2.61.0: with a stuck stretch masked, the recovery bin
+                    # is masked too, so summing today's masked net bins
+                    # leaves out everything the target counted while it was
+                    # not reporting (4.2 kWh against a true 16.8 in the
+                    # pinning test). Subtracting from the unmasked series
+                    # instead lets the deficit carry net the subtracted use
+                    # out of the recovery reading, which carries the day's
+                    # count so far: the day's total is right even though no
+                    # single bin of the stretch is. While the stretch is
+                    # still open, both give the same figure (nothing since
+                    # the stall), so the seed is unchanged then. Labels and
+                    # the net-actuals table keep the masked series.
+                    today_net = None
+                    if unmasked_series is not None and exp_cfg.source_is_cumulative:
+                        try:
+                            today_net, _ = apply_load_subtract(
+                                unmasked_series, subtract_inputs,
+                                carry_deficit_days=self._local_dates(
+                                    unmasked_series.index
+                                ),
+                            )
+                        except Exception as e:
+                            logger.debug(
+                                f"  {exp_cfg.name}: today's net use from the "
+                                f"unmasked series failed ({e}); seeding from "
+                                f"the measured bins only"
+                            )
+                            today_net = None
                     # v2.55.0: scoring, bands and the cumulative seed use
                     # this series too. Non-fatal: a failed write leaves the
                     # previous actuals in place and the forecast unaffected.
@@ -4149,6 +4188,7 @@ class MLForecastLabApp:
                         await self._record_net_actuals(
                             exp_cfg, series, now, sub_audit,
                             incomplete=subtract_incomplete,
+                            today_net=today_net,
                         )
                     except Exception as e:
                         logger.warning(

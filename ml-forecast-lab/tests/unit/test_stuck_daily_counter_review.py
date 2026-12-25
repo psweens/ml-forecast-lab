@@ -356,17 +356,35 @@ class TestLoadSubtract:
         assert day.sum() == pytest.approx(0.02 * 30 * 35, abs=0.05)
         assert day.sum() <= 0.02 * 1440 + 1e-6
 
-    def test_recovered_parent_does_not_overstate_todays_seed(self, tmp_path):
-        # Parent stalled 14 Jul 22:00 BST, back 15 Jul 10:02 BST; 14:00 BST
-        # now. The first cut seeded 23.74 kWh (house use so far ~16.8).
+    def test_recovered_parent_seeds_todays_true_net_use(self, tmp_path):
+        # Parent stalled 14 Jul 22:00 BST, back 15 Jul 10:02 BST with the
+        # day's count so far; 14:00 BST now. House use so far is 16.8 kWh.
+        # Masking first and summing the measured net bins overstated it
+        # (23.74: the recovery bin kept the EV's 7 kWh); masking the
+        # recovery bin as well then undercounted it (4.2: only 10:30-14:00).
+        # The seed is now the day's subtraction before masking, where the
+        # deficit carry takes the EV's charge off the recovery reading.
         out = (pd.Timestamp("2026-07-14 21:00"), pd.Timestamp("2026-07-15 09:00"))
         (pds, pv), (eds, ev) = _parent_and_ev(_start(), NOW.replace(tzinfo=None), drop=out)
         exp = _subtract_exp()
         app, _ = _fetch(tmp_path / "a.db", exp, {LOAD: _rows(pds, pv), EV: _rows(eds, ev)})
         seed = app._net_today[exp.name]["value"]
-        # 10:30-14:00 BST measured: lower than the true 16.8, never higher.
-        assert seed == pytest.approx(0.02 * 30 * 7, abs=0.05)
-        assert seed <= 0.02 * 14 * 60 + 1e-6
+        assert seed == pytest.approx(0.02 * 14 * 60, abs=0.1)
+        # The labels and the net-actuals table stay masked over the stretch.
+        net = app.history_db.get_history(app.history_db.net_actuals_table(exp.name))
+        net = net.set_index("ds")["y"]
+        assert net["2026-07-14 21:00":"2026-07-15 09:00"].isna().all()
+
+    def test_open_stretch_seed_is_the_measured_bins(self, tmp_path):
+        # Still stuck at 14:00 BST: nothing since the stall is known, and
+        # the subtraction before masking gives the same figure (0 today).
+        out = (pd.Timestamp("2026-07-14 21:00"), NOW.replace(tzinfo=None))
+        (pds, pv), (eds, ev) = _parent_and_ev(_start(), NOW.replace(tzinfo=None), drop=out)
+        exp = _subtract_exp()
+        app, _ = _fetch(
+            tmp_path / "a.db", exp, {LOAD: _rows(pds, pv), EV: _rows(eds, ev)},
+        )
+        assert app._net_today[exp.name]["value"] == pytest.approx(0.0, abs=1e-9)
 
 
 # ---------------------------------------------------------------------
