@@ -379,6 +379,46 @@ class CovariateResolver:
             )
             return fallback
 
+    async def fetch_entity_history(
+        self,
+        entity_id: str,
+        start: datetime,
+        end: datetime,
+        *,
+        table: str,
+        freq: str = "30min",
+        label: str = "Entity",
+    ) -> tuple[pd.DataFrame, bool]:
+        """Raw ``[ds, value]`` state history of ``entity_id`` in
+        ``[start, end]``, cached in ``table``.
+
+        v2.60.0: the covariate cache (cache-then-delta fetch, one-time
+        backfill of a widened window, shared retention, worker-thread DB
+        calls) for callers that cache an entity under a table of their
+        own — ``load_subtract`` sensors, in the bare entity table the
+        target uses, so their history outlives HA's recorder like the
+        target's does.
+
+        Returns ``(frame, complete)``: ``ds`` is tz-naive UTC, as
+        ``_fetch_raw_history`` returns it; ``complete`` is False when HA's
+        fetch failed and only the cached rows were served, so the frame may
+        stop before ``end``. With no cached rows an HA error raises. Without
+        a ``history_db`` this is a plain full-window fetch and ``table`` is
+        unused. ``label`` names the entity's role in the log lines.
+        """
+        outcome: dict = {}
+        df = await self._fetch_raw_history(
+            entity_id, start, end, None, freq,
+            table=table, outcome=outcome, label=label,
+        )
+        if (
+            not df.empty
+            and hasattr(df["ds"].dtype, "tz")
+            and df["ds"].dt.tz is not None
+        ):
+            df["ds"] = df["ds"].dt.tz_localize(None)
+        return df, bool(outcome.get("complete", True))
+
     async def _fetch_raw_history(
         self,
         entity_id: str,
@@ -386,6 +426,10 @@ class CovariateResolver:
         end: datetime,
         attribute_key: Optional[str],
         freq: str = "30min",
+        *,
+        table: Optional[str] = None,
+        outcome: Optional[dict] = None,
+        label: str = "Covariate",
     ) -> pd.DataFrame:
         """Return raw ``[ds, value]`` observations in ``[start, end]``.
 
@@ -423,6 +467,12 @@ class CovariateResolver:
         holding, and ``get_history`` is an unbounded ``SELECT`` — inline,
         that would block the event loop once per covariate per cycle
         (the same audit F9 reasoning the target path carries).
+
+        v2.60.0, for ``fetch_entity_history``: ``table`` replaces the
+        ``cov_`` cache table; ``outcome``, when given, gets ``complete`` —
+        False when HA failed and only the cached rows were served; and
+        ``label`` replaces "Covariate" in the log lines. With the defaults
+        the covariate path is unchanged.
         """
         include_attrs = attribute_key is not None
 
@@ -439,9 +489,12 @@ class CovariateResolver:
 
         # --- Read cache (rows within the requested window) ---
         cached = pd.DataFrame(columns=["ds", "value"])
-        table: Optional[str] = None
+        table_override, table = table, None
         try:
-            table = self._cov_cache_table(entity_id, attribute_key)
+            table = (
+                table_override if table_override is not None
+                else self._cov_cache_table(entity_id, attribute_key)
+            )
             c = await asyncio.to_thread(
                 self.history_db.get_history, table,
             )  # columns [ds, y]
@@ -451,7 +504,7 @@ class CovariateResolver:
                 if len(c) > 0:
                     cached = c[["ds", "value"]]
         except Exception as e:  # pragma: no cover - defensive
-            logger.debug(f"Covariate cache read failed for {entity_id}: {e}")
+            logger.debug(f"{label} cache read failed for {entity_id}: {e}")
             cached = pd.DataFrame(columns=["ds", "value"])
 
         # --- Determine the delta fetch start ---
@@ -479,7 +532,7 @@ class CovariateResolver:
             fetch_start = start
             if needs_backfill and len(cached) > 0:
                 logger.info(
-                    f"Covariate cache for {entity_id} starts inside the "
+                    f"{label} cache for {entity_id} starts inside the "
                     f"requested window — fetching the full window once to "
                     f"backfill, then resuming delta fetches."
                 )
@@ -503,10 +556,12 @@ class CovariateResolver:
             # HA did not return is masked, imputed and flagged downstream
             # like any other gap. The backfill horizon is not recorded.
             logger.warning(
-                f"Covariate history fetch failed for {entity_id} ({e}); "
+                f"{label} history fetch failed for {entity_id} ({e}); "
                 f"using {len(cached)} cached observations up to "
                 f"{cached['ds'].max()}."
             )
+            if outcome is not None:
+                outcome["complete"] = False
             return cached.sort_values("ds").reset_index(drop=True)
         # Record the horizon only once the fetch has actually returned. HA
         # can time out on a two-year window, and marking the attempt up
@@ -539,7 +594,7 @@ class CovariateResolver:
                     self.history_db.cleanup, table, oldest,
                 )
             except Exception as e:  # pragma: no cover - defensive
-                logger.debug(f"Covariate cache write failed for {entity_id}: {e}")
+                logger.debug(f"{label} cache write failed for {entity_id}: {e}")
 
         # --- Merge cached + delta ---
         if len(cached) > 0 and not new_df.empty:

@@ -2762,6 +2762,7 @@ class MLForecastLabApp:
         start: datetime,
         now: datetime,
         freq: str,
+        incomplete: Optional[set] = None,
     ) -> list:
         """Fetch and preprocess ``load_subtract`` sensors for one experiment.
 
@@ -2769,9 +2770,23 @@ class MLForecastLabApp:
         directly to ``apply_load_subtract``. Each series is on the same
         grid (``freq``) as the target load.
 
-        Fetch path mirrors the target-load path in ``_fetch_and_preprocess``
-        (raw history via HA REST, tz-naive normalisation), but runs the
-        cumulative→interval step based on each entry's explicit
+        v2.60.0: each sensor's raw history is cached in SQLite like the
+        target's, in the bare entity table (``safe_table_name``), and only
+        the rows newer than the cache are fetched from HA. It used to be
+        fetched whole from HA on every call and never kept, so the usable
+        window was capped at HA's recorder retention: older target rows were
+        dropped (``on_missing: drop``) or kept with nothing subtracted
+        (``zero``). The cache is the covariate one
+        (``CovariateResolver.fetch_entity_history``); sharing the target's
+        namespace means a sensor that is another experiment's target reads
+        that experiment's history. When HA fails and only cached rows are
+        served, the sensor's ``entity_id`` is added to ``incomplete`` (when
+        given), so the caller keeps the net-actuals table and today's seed as
+        the last complete fetch left them.
+
+        Normalisation mirrors the target-load path in ``_fetch_and_preprocess``
+        (tz-naive UTC), but runs the cumulative→interval step based on each
+        entry's explicit
         ``source`` field. ``source='auto'`` defers to the target's
         ``source_is_cumulative``/``reset_daily`` — correct only when the
         subtract sensor has the same semantics as the parent.
@@ -2790,13 +2805,24 @@ class MLForecastLabApp:
         )
 
         inputs: list = []
+        resolver = getattr(self, "covariate_resolver", None)
         for sub_cfg in exp_cfg.load_subtract:
             entity_id = sub_cfg.entity_id
             try:
-                raw_records = await self.ha_interface.get_history(
-                    entity_id, start, now,
-                )
-                sub_df = normalise_history(raw_records)
+                complete = True
+                if self.history_db is not None and resolver is not None:
+                    sub_df, complete = await resolver.fetch_entity_history(
+                        entity_id, start, now,
+                        table=self.history_db.safe_table_name(entity_id),
+                        freq=freq, label="load_subtract",
+                    )
+                else:
+                    raw_records = await self.ha_interface.get_history(
+                        entity_id, start, now,
+                    )
+                    sub_df = normalise_history(raw_records)
+                if not complete and incomplete is not None:
+                    incomplete.add(entity_id)
                 if sub_df.empty:
                     logger.warning(
                         f"    ⊘ load_subtract[{entity_id}]: no history returned "
@@ -2859,8 +2885,10 @@ class MLForecastLabApp:
 
                 logger.info(
                     f"    ↓ load_subtract[{entity_id}]: "
-                    f"{len(raw_records)} raw → {len(sub_series)} aligned "
-                    f"(source={source}, on_missing={sub_cfg.on_missing})"
+                    f"{len(sub_df)} raw → {len(sub_series)} aligned "
+                    f"(source={source}, on_missing={sub_cfg.on_missing}"
+                    + ("" if complete else ", cached rows only")
+                    + ")"
                 )
             except Exception as e:
                 # Non-fatal per-sensor: log and skip. apply_load_subtract will
@@ -2948,6 +2976,7 @@ class MLForecastLabApp:
 
     async def _record_net_actuals(
         self, exp_cfg, net: pd.Series, now: datetime, audit: dict,
+        incomplete: Optional[set] = None,
     ) -> None:
         """Keep an experiment's target after ``load_subtract``.
 
@@ -2987,12 +3016,15 @@ class MLForecastLabApp:
         cumulative = bool(getattr(exp_cfg, "source_is_cumulative", False))
 
         # A sensor that failed to fetch was not subtracted: keep the seed and
-        # the table as the last complete fetch left them.
+        # the table as the last complete fetch left them. v2.60.0: so is one
+        # served from its cache after HA failed (``incomplete``), whose rows
+        # stop where the cache does.
         per_sensor = audit.get("per_sensor", [])
-        if len(per_sensor) < len(exp_cfg.load_subtract or []):
+        if len(per_sensor) < len(exp_cfg.load_subtract or []) or incomplete:
             logger.info(
-                f"  {exp_cfg.name}: a load_subtract sensor was not fetched; "
-                f"actuals after subtraction are left as they were"
+                f"  {exp_cfg.name}: a load_subtract sensor was not fetched"
+                + (f" in full ({', '.join(sorted(incomplete))})" if incomplete else "")
+                + "; actuals after subtraction are left as they were"
             )
             return
         if cumulative:
@@ -3428,6 +3460,13 @@ class MLForecastLabApp:
                     ent, getattr(cov, "future_value_key", None),
                 ))
 
+        # v2.60.0: each load_subtract sensor's history, cached in the bare
+        # entity table like a target's.
+        for sub in (getattr(exp, "load_subtract", None) or []):
+            ent = getattr(sub, "entity_id", None)
+            if ent:
+                _add(ent)
+
         # v2.55.0: the experiment's own net-actuals table.
         if getattr(exp, "load_subtract", None) and getattr(exp, "name", None):
             try:
@@ -3447,7 +3486,8 @@ class MLForecastLabApp:
         far shorter, purge window, those rows are unrecoverable. Retention
         is therefore the LARGEST ``max_age`` among every experiment
         referencing the entity behind ``table``, in any role: target,
-        state-mode external forecast, or covariate.
+        state-mode external forecast, covariate, or (v2.60.0)
+        ``load_subtract`` sensor.
 
         Rebuilt from the live config on each call rather than cached:
         ``load_config`` rebinds a new ``AppConfig`` on a timer and on
@@ -3715,9 +3755,10 @@ class MLForecastLabApp:
         # clipping ran first, those spikes would elevate the 99.5-percentile
         # bound and mute real baseline peaks after subtraction.
         if getattr(exp_cfg, "load_subtract", None):
+            subtract_incomplete: set = set()
             try:
                 subtract_inputs = await self._prepare_load_subtract_inputs(
-                    exp_cfg, start, now, freq,
+                    exp_cfg, start, now, freq, incomplete=subtract_incomplete,
                 )
             except Exception as e:
                 logger.error(
@@ -3758,6 +3799,7 @@ class MLForecastLabApp:
                     try:
                         await self._record_net_actuals(
                             exp_cfg, series, now, sub_audit,
+                            incomplete=subtract_incomplete,
                         )
                     except Exception as e:
                         logger.warning(
