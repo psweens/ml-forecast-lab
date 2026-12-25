@@ -584,11 +584,55 @@ def _seed_lag_buffer(grid_y, fallback, last_ts, n_values: int):
         return values, [False] * len(values)
 
     tail = grid_y.loc[:last_ts].iloc[-n_values:]
-    filled, imputed = causal_impute(tail)
+    if tail.notna().any():
+        filled, imputed = causal_impute(tail)
+    else:
+        # v2.61.0: an unmeasured tail longer than the buffer (a counter
+        # stuck for days, the forecast anchored at the grid end) has no
+        # observation inside it, and causal_impute would hand the model
+        # 0.0 for every lag. Impute from the whole prior grid instead —
+        # still strictly prior, still flagged. Unreachable before
+        # v2.61.0: the anchor was always a measured row.
+        filled, imputed = causal_impute(grid_y.loc[:last_ts])
+        filled, imputed = filled.iloc[-n_values:], imputed.iloc[-n_values:]
     return (
         [float(v) for v in filled.to_numpy()],
         [bool(v) for v in imputed.to_numpy()],
     )
+
+
+def _forecast_anchor(combined, grid_index, window_frame):
+    """Where a forecast starts, and the frame its held values are read from.
+
+    Returns ``(last_ts, anchor_frame)``: the forecast's first step is
+    ``last_ts + interval``, and the "last observed" covariate values and
+    covariate indicators carried across the horizon are
+    ``anchor_frame[c].iloc[-1]``.
+
+    v2.61.0: the end of the fresh grid when it runs past the last
+    supervised row. Rows whose label is unmeasured leave the supervised
+    frame, so when the newest rows have none — a stuck daily counter
+    masked since midnight, a subtracted sensor that stopped under
+    ``on_missing: drop`` — anchoring on ``combined.index[-1]`` published a
+    forecast that started hours or days in the past and did not move. The
+    tail is missing labels, not missing time: the lag buffer
+    (``_seed_lag_buffer``) and the neural window are built across it,
+    imputed and flagged as for an outage inside the history, and the held
+    values come from the window frame's row at the grid end (imputed
+    complete grid, same columns as ``combined``).
+
+    ``grid_index`` / ``window_frame`` are None on the cached-frame
+    fallback, which keeps its last supervised row. A grid that ends at a
+    labelled row returns ``(combined.index[-1], combined)`` unchanged, so
+    a gap-free experiment is bit-identical.
+    """
+    last_ts = combined.index[-1]
+    if grid_index is None or window_frame is None or len(grid_index) == 0:
+        return last_ts, combined
+    end = grid_index[-1]
+    if end <= last_ts or len(window_frame) == 0 or window_frame.index[-1] != end:
+        return last_ts, combined
+    return end, window_frame
 
 
 def _computed_source_columns(exp_cfg) -> frozenset:
@@ -1670,7 +1714,10 @@ class CachedForecast:
     ``diag`` carries the model's inputs and raw output for the replay tool:
     ``path`` (``neural``/``tree``), ``model_output``, ``future_covariates``,
     and ``window``/``steps_tick``/``channel_names`` (neural) or ``X_rows``
-    (tree, one feature row per recursive step).
+    (tree, one feature row per recursive step). ``last_ts`` is the anchor:
+    ``ds_future`` starts one interval after it. v2.61.0: the end of the
+    fresh grid, measured or not (``_forecast_anchor``); the last row of the
+    cached training frame when the fresh fetch failed.
     """
 
     status: str
@@ -3919,9 +3966,11 @@ class MLForecastLabApp:
         # publishes timestamps in the past — the holiday/empty-tank case
         # for a `cumulative` + `reset_daily` daily counter is the canonical
         # trigger. Synthesise samples from `last_ts + interval` up to
-        # `now`, all carrying the live state, so `last_ts ≈ now` and the
-        # rest of the pipeline (lag features, cumulative seed, forecast
-        # anchoring) sees a frame consistent with current wall-clock.
+        # `now`, all carrying the live state, so the grid reaches `now`.
+        # v2.61.0: the forecast is anchored at the grid's end, not at the
+        # last measured label (`_forecast_anchor`), so it starts at `now`
+        # even when those intervals are masked as unmeasured below; its
+        # lag features then read them imputed and flagged.
         # Synthetics are NOT persisted — they're regenerated from the
         # live state each cycle so a real source resumption immediately
         # supersedes them. v2.61.0: carried past local midnight, a
@@ -6413,7 +6462,11 @@ class MLForecastLabApp:
 
         # 5. Generate full forecast curve at regular intervals
         n_lags = 12
-        last_ts = combined.index[-1]
+        # v2.61.0: at the end of the grid, not the last supervised row,
+        # when the newest labels are unmeasured (_forecast_anchor).
+        last_ts, _anchor_frame = _forecast_anchor(
+            combined, df.index, missing_report["window_frame"],
+        )
         lag_values = y[-n_lags:]
         future_periods = getattr(exp_cfg, 'future_periods', 48)
 
@@ -6422,7 +6475,7 @@ class MLForecastLabApp:
             # Model was trained with horizons [1, 2, ..., future_periods] so
             # predict_sequence returns all steps directly — no interpolation.
             # Uses build_inference_window (not create_sliding_windows) so
-            # the window's last timestep IS combined.iloc[-1] = last_ts,
+            # the window's last timestep IS last_ts (the grid end, v2.61.0),
             # not last_ts - 1 interval. See features.build_inference_window
             # docstring for the rationale.
             from ml_forecast_lab.features import (
@@ -6511,7 +6564,8 @@ class MLForecastLabApp:
             # The window frame's tail up to last_ts: contiguous grid
             # rows, so the model's 24 h of context is 24 h of wall clock
             # even when the target has a recent outage (imputed there,
-            # and flagged via the y_missing channel).
+            # and flagged via the y_missing channel). v2.61.0: up to the
+            # grid end when the newest labels are unmeasured.
             _frame_tail_prod = missing_report["window_frame"].loc[:last_ts]
             last_window, _ = build_inference_window(
                 _frame_tail_prod,
@@ -6610,8 +6664,9 @@ class MLForecastLabApp:
                         except Exception as e:
                             logger.debug(f"Future fetch failed for {cov_name}: {e}")
 
+            # v2.61.0: read at the anchor row (_forecast_anchor).
             last_cov_vals = {
-                c: float(combined[c].iloc[-1]) if c in combined.columns else 0.0
+                c: float(_anchor_frame[c].iloc[-1]) if c in _anchor_frame.columns else 0.0
                 for c in raw_cov_cols
             }
 
@@ -6632,8 +6687,8 @@ class MLForecastLabApp:
                 missing_report.get("indicator_cols") or [], feature_cols,
             )
             last_flag_vals = {
-                c: float(combined[c].iloc[-1])
-                for c in cov_indicators if c in combined.columns
+                c: float(_anchor_frame[c].iloc[-1])
+                for c in cov_indicators if c in _anchor_frame.columns
             }
             _lag_reach = max(
                 n_lags, steps_per_day * 2, max(rolling_windows or [1]),
@@ -9343,7 +9398,14 @@ class MLForecastLabApp:
                 )
 
         n_lags = 12
-        last_ts = combined.index[-1]
+        # v2.61.0: at the end of the fresh grid, not the last supervised
+        # row, when the newest labels are unmeasured (_forecast_anchor).
+        # The cached-frame fallback keeps its last row.
+        last_ts, _anchor_frame = _forecast_anchor(
+            combined,
+            _grid_y.index if used_fresh_frame else None,
+            _fresh_window_frame if used_fresh_frame else None,
+        )
         y = combined["target"].values.astype(np.float32)
         # Provide enough lag values for periodic lags (same-time-yesterday etc.)
         steps_per_day = max(1, 1440 // exp_cfg.interval_minutes)
@@ -9378,7 +9440,7 @@ class MLForecastLabApp:
             raw_cov_cols = neural_covariate_columns(combined.columns)
 
             # Build the single inference window whose last timestep IS
-            # combined.index[-1] = last_ts. The previous implementation
+            # last_ts (the grid end, v2.61.0). The previous implementation
             # called create_sliding_windows with horizon_steps=[1] on a
             # (window_size + 1)-row tail, which reserves the final row
             # as an unused y-label and so produces a window ending at
@@ -9486,6 +9548,8 @@ class MLForecastLabApp:
             # frame when the fresh fetch produced one: contiguous rows up
             # to last_ts, target causally imputed across any recent
             # outage, invented cells flagged via the y_missing channel.
+            # v2.61.0: up to the grid end when the newest labels are
+            # unmeasured, the tail imputed and flagged the same way.
             # The cached-frame fallback has no grid to rebuild from and
             # keeps the legacy supervised tail.
             _win_src = combined
@@ -9594,9 +9658,11 @@ class MLForecastLabApp:
             cov_indicators = _pinned_indicator_map(
                 cache.get("missing_indicators") or [], feature_cols,
             )
+            # v2.61.0: held from the anchor row, which is the grid end's
+            # window-frame row when the newest labels are unmeasured.
             last_flag_vals = {
-                c: float(combined[c].iloc[-1])
-                for c in cov_indicators if c in combined.columns
+                c: float(_anchor_frame[c].iloc[-1])
+                for c in cov_indicators if c in _anchor_frame.columns
             }
 
             steps_per_day = max(1, 1440 // exp_cfg.interval_minutes)
@@ -9622,8 +9688,9 @@ class MLForecastLabApp:
             # covariate has no role=future entry (lagged-only signals)
             # or its future fetch fails. The full tree feature row
             # prefers future_cov_values[c] below when available.
+            # v2.61.0: read at the anchor, like the flags above.
             last_cov_vals = {
-                c: float(combined[c].iloc[-1]) if c in combined.columns else 0.0
+                c: float(_anchor_frame[c].iloc[-1]) if c in _anchor_frame.columns else 0.0
                 for c in raw_cov_cols
             }
 
