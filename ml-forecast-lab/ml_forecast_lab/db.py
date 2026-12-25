@@ -1103,6 +1103,7 @@ class HistoryDB:
         model_version: Optional[str] = None,
         day_offset_hours: Optional[float] = None,
         cumulative_source: bool = True,
+        day_zone: Optional[str] = None,
     ) -> dict:
         """
         Compute forecast accuracy by lead time.
@@ -1152,6 +1153,7 @@ class HistoryDB:
                     interval_minutes, model_name, model_version,
                     day_offset_hours=day_offset_hours,
                     cumulative_source=cumulative_source,
+                    day_zone=day_zone,
                 )
             return self._get_forecast_accuracy_locked(
                 experiment, actuals_table, max_age_days, interval_minutes,
@@ -1497,6 +1499,11 @@ class HistoryDB:
         # needing the caller to know units. In increment mode it reads
         # the same per-bin increments as the accuracy query so the
         # baseline matches what errors are measured against.
+        # v2.65.0: and otherwise the interval grid the errors are measured
+        # on. The mean of the stored rows weights a sensor's busy periods
+        # by how often it reported in them, so a sensor that reports on
+        # change had a typical level well above its interval mean and the
+        # same error read as a smaller share of it.
         typical = None
         try:
             if increment:
@@ -1506,9 +1513,8 @@ class HistoryDB:
                 )
             else:
                 cursor.execute(
-                    f"SELECT AVG(ABS(value)) FROM {actuals_table} "
-                    "WHERE SUBSTR(ds, 1, 19) >= ?",
-                    (cutoff_str,),
+                    "SELECT AVG(ABS(value)) FROM _mlfl_actuals_grid_tmp "
+                    "WHERE value IS NOT NULL"
                 )
             row = cursor.fetchone()
             if row and row[0] is not None:
@@ -1551,6 +1557,41 @@ class HistoryDB:
             },
         }
 
+    @staticmethod
+    def _utc_offset_sql(epoch_expr: str, zone: str, start, end) -> Optional[str]:
+        """SQL for ``zone``'s UTC offset in seconds at the instant
+        ``epoch_expr`` (an SQL expression in Unix seconds), valid for
+        instants from ``start`` to ``end`` (UTC). None for an unknown zone.
+        ``epoch_expr`` may be a ``str.format`` placeholder such as ``{e}``.
+
+        v2.65.0: one offset for a whole window cut every day before a clock
+        change at the wrong hour. The offset is read off the zone at each
+        quarter hour of the window and written as a CASE over the instants
+        at which it changes (none, one or two in a month).
+        """
+        try:
+            from zoneinfo import ZoneInfo
+            tz = ZoneInfo(zone)
+            stamps = pd.date_range(
+                pd.Timestamp(start).floor("h"), pd.Timestamp(end).ceil("h"),
+                freq="15min", tz="UTC",
+            )
+            offsets = [
+                int(t.to_pydatetime().astimezone(tz).utcoffset().total_seconds())
+                for t in stamps
+            ]
+        except Exception:
+            return None
+        if not offsets:
+            return None
+        whens = "".join(
+            f"WHEN {epoch_expr} < {int(stamps[i].timestamp())} THEN {offsets[i - 1]} "
+            for i in range(1, len(offsets)) if offsets[i] != offsets[i - 1]
+        )
+        if not whens:
+            return f"({offsets[-1]})"
+        return f"(CASE {whens}ELSE {offsets[-1]} END)"
+
     def _get_forecast_accuracy_daily_cumulative_locked(
         self,
         experiment: str,
@@ -1561,27 +1602,33 @@ class HistoryDB:
         model_version: Optional[str] = None,
         day_offset_hours: Optional[float] = None,
         cumulative_source: bool = True,
+        day_zone: Optional[str] = None,
     ) -> dict:
         """Lead-time accuracy in **daily-cumulative space**.
 
-        Two flavours, selected by ``cumulative_source``:
+        Both sides are running totals of a local day. The actual one is
+        BUILT here from per-interval actuals, in ``_mlfl_actuals_cum_tmp``:
 
-        * ``cumulative_source=True`` (daily-reset cumulative sensors, e.g.
-          ``sensor.energy_today``): the actuals table already holds the
-          running daily total, so it is read directly — the ``seed`` and
-          the comparison value are raw readings.
+        * ``cumulative_source=True`` (a counter, e.g.
+          ``sensor.energy_today``): the cumulative sum of each bin's use
+          under the training label's rule
+          (``_materialise_actuals_increments``, or the net-actuals table of
+          a ``load_subtract`` experiment). A day's total is known for as
+          long as every bin since local midnight has a measured use.
         * ``cumulative_source=False`` (instantaneous sensors, e.g. a kW
-          power reading): there is no cumulative actual to read, so the
-          running daily total is BUILT here by cumulatively summing the
-          per-interval actual values within each local day (reset at
-          midnight). The forecast side is identical — ``forecast_log``
-          stores the per-interval predicted value for both sensor kinds,
-          so summing it within the day gives the predicted running total.
-          This makes the per-interval ↔ cumulative accuracy switch
-          meaningful on every experiment, not just cumulative ones.
+          power reading): the cumulative sum of the per-interval means,
+          times the bin length.
 
-        For each (issued_at, target_dt, predicted) row we compute the
-        ``predicted_cumulative`` at target_dt:
+        v2.65.0: a counter's total was the raw reading of the bin, which
+        fails wherever the counter does not report in a bin. A forecast
+        issued in a quiet bin was seeded with 0, as if nothing had been
+        used that day; a quiet target bin was not scored, so a counter
+        that is still at midnight had no end-of-day figure; and a bin that
+        holds the reset averaged readings from both sides of it. The
+        per-bin use has none of these: a quiet bin is a zero increment,
+        and a reset inside a bin keeps the use recorded before it.
+
+        For each (issued_at, target_dt, predicted) row:
 
             predicted_cumulative = seed
                                   + Σ (per-interval predictions within
@@ -1589,21 +1636,31 @@ class HistoryDB:
                                        chronological order up to and
                                        including this target_dt)
 
-        where ``seed`` is the actual cumulative reading at issued_at
-        when target_dt lands in the SAME local day as issued_at, and
-        0 otherwise (because the daily-reset sensor restarts at
-        midnight, so the prior day's accumulation is irrelevant).
+        ``seed`` is the actual running total at the end of the bin before
+        the forecast's first target of that day: what had been used when
+        the forecast's own bins begin. It is 0 when that bin belongs to
+        the day before (the forecast covers the day from its first bin),
+        and the row is not scored when the total is unknown there.
+        v2.65.0: it was the total of the bin the forecast was issued in,
+        which is the same bin only when the first target is the next one.
+        After a quiet spell the forecast starts earlier, and the bins in
+        between were counted twice.
 
-        This is then compared against the raw cumulative actual at
-        target_dt — for a daily-reset sensor that reading IS the
-        demand-so-far on that day. Errors integrate per-interval
-        errors, so the lead-time MAE curve typically grows with lead.
-        That's expected: this metric answers "how close is the
-        predicted day-so-far to actual day-so-far", not "how close is
-        each per-interval delta".
+        Days are local days. With ``day_zone`` (Home Assistant's time
+        zone) the UTC offset is the zone's at each instant, so a window
+        that spans a clock change cuts every day at its own midnight
+        (v2.65.0: the offset of the moment the tab was opened was applied
+        to the whole window, and for up to a month after the clocks went
+        back each earlier day's last bin was read after the reset).
+        Without a zone, ``day_offset_hours`` is applied throughout.
+
+        Errors integrate per-interval errors, so the lead-time MAE curve
+        typically grows with lead. That's expected: this metric answers
+        "how close is the predicted day-so-far to actual day-so-far", not
+        "how close is each per-interval delta".
 
         ``forecast_log.predicted`` is logged as per-interval delta for
-        cumulative sensors (see main.py:5068 and the comment in
+        cumulative sensors (see the comment in
         ``_get_forecast_accuracy_locked``); this function relies on
         that invariant.
         """
@@ -1630,11 +1687,12 @@ class HistoryDB:
         # sensor already reports a total, so its scale stays 1.0.
         interval_hours = max(1, int(interval_minutes)) / 60.0
         pred_scale = 1.0 if cumulative_source else interval_hours
-        # v2.55.0: a net-actuals table holds each bin's use, not a running
-        # total, so for a cumulative experiment the running daily total is
-        # built here like an instantaneous sensor's, at scale 1.
-        net_bins = (
-            cumulative_source and actuals_table.startswith(NET_ACTUALS_PREFIX)
+        # v2.55.0: a net-actuals table holds each bin's use already.
+        # v2.65.0: any other counter's use per bin comes from its
+        # increments, so both are summed the same way.
+        from_increments = (
+            cumulative_source
+            and not actuals_table.startswith(NET_ACTUALS_PREFIX)
         )
         interval_sec = max(60, int(interval_minutes) * 60)
         bucket_min = max(1, int(interval_minutes))
@@ -1654,145 +1712,172 @@ class HistoryDB:
 
         # v2.40.10: TZ-aware day bucketing. Forecasts are stored in
         # UTC, but HA's daily-reset sensors (sensor.<x>_today) reset
-        # at LOCAL midnight. A UTC ``SUBSTR(target_dt, 1, 10)`` lumps
-        # all of a UTC day into one bucket, but for a viewer in BST
-        # (UTC+1) the "last same-UTC-day target" sits at 23:30 UTC =
-        # 00:30 local — right after the local-midnight reset — so the
-        # actual_cumulative reading at that target is back near zero
-        # and the End-of-day card reads ~0% actual every cycle.
-        # ``day_offset_hours`` shifts the day-bucketing key so it
-        # follows local midnight instead. Mirrors what the stability
-        # function does at db.py:2169-2180.
-        off = float(day_offset_hours or 0.0)
-        off_seconds = int(off * 3600)
-        if off_seconds == 0:
-            target_day_expr = "SUBSTR(fl.target_dt, 1, 10)"
-            issued_day_expr = "SUBSTR(fl.issued_at, 1, 10)"
-        else:
-            # ``off_seconds`` is a Python int derived from a numeric
-            # endpoint param — safe to interpolate directly. Inlining
-            # it (rather than bind-param) avoids shuffling extra
-            # placeholders into two separate queries with different day-
-            # expression counts.
-            target_day_expr = (
-                "strftime('%Y-%m-%d', "
-                f"CAST(strftime('%s', fl.target_dt) AS INTEGER) + {off_seconds}, "
-                "'unixepoch')"
+        # at LOCAL midnight, so the day key follows local midnight.
+        # v2.65.0: by the zone's offset at each instant when the zone is
+        # known (see the docstring); by one offset otherwise. Offsets are
+        # Python ints, safe to inline.
+        off_seconds = int(float(day_offset_hours or 0.0) * 3600)
+
+        offset_template = None
+        if day_zone:
+            offset_template = self._utc_offset_sql(
+                "{e}", day_zone,
+                datetime.utcnow() - timedelta(days=max_age_days + 4),
+                datetime.utcnow() + timedelta(days=2),
             )
-            issued_day_expr = (
-                "strftime('%Y-%m-%d', "
-                f"CAST(strftime('%s', fl.issued_at) AS INTEGER) + {off_seconds}, "
-                "'unixepoch')"
+
+        def _offset(epoch_expr: str) -> str:
+            if offset_template is not None:
+                return offset_template.replace("{e}", epoch_expr)
+            return f"({off_seconds})"
+
+        def _day(col: str) -> str:
+            epoch = f"CAST(strftime('%s', {col}) AS INTEGER)"
+            return (
+                f"strftime('%Y-%m-%d', {epoch} + {_offset(epoch)}, 'unixepoch')"
             )
+
+        target_day_expr = _day("fl.target_dt")
+        issued_day_expr = _day("fl.issued_at")
 
         # v2.41.0 (audit F4): indexed temp table instead of a per-query
         # co-routine CTE — see _materialise_actuals_grid.
+        # v2.65.0: the grid starts two days before the window, so the
+        # window's first local day is summed from its own midnight in any
+        # zone, and leaves out the bin still being filled, whose total is
+        # not final.
+        grid_since_str = (
+            datetime.utcnow() - timedelta(days=max_age_days + 2)
+        ).strftime("%Y-%m-%d %H:%M:%S")
         if not self._materialise_actuals_grid(
-            cursor, actuals_table, interval_sec, cutoff_str,
+            cursor, actuals_table, interval_sec, grid_since_str,
+            increment=from_increments, complete_only=True,
         ):
             return {"error": "could not build actuals grid"}
+        grid_rel = (
+            "_mlfl_actuals_vals_tmp" if from_increments
+            else "_mlfl_actuals_grid_tmp"
+        )
 
         # The joins below read the running-daily-total ACTUAL from
-        # ``actuals_rel``. For a cumulative-source sensor that IS the raw
-        # grid (the sensor already reports the running total). For an
-        # instantaneous sensor we build it here by cumulatively summing
-        # the per-interval actual values within each local day (same day
-        # key + offset as the forecast side), so the seed and comparison
-        # land in the same running-total space as the summed predictions.
-        actuals_rel = "_mlfl_actuals_grid_tmp"
-        # Cumulative readings are non-negative by construction, so the
-        # raw path keeps the ``>= 0`` sanity guard. A summed-demand series
-        # can legitimately be small/zero but a hard ``>= 0`` would wrongly
-        # drop signed sensors, so the built path only requires non-NULL.
+        # ``_mlfl_actuals_cum_tmp``: the per-interval actuals summed within
+        # each local day (same day key as the forecast side), so the seed
+        # and the comparison land in the same running-total space as the
+        # summed predictions.
+        actuals_rel = "_mlfl_actuals_cum_tmp"
+        # A day's use is non-negative, so a counter's total keeps the
+        # ``>= 0`` sanity guard. A summed-demand series can legitimately be
+        # negative (a signed sensor), so the built path only requires
+        # non-NULL.
         ag_guard = "AND ag.value >= 0" if cumulative_source else ""
         typ_guard = "AND value >= 0" if cumulative_source else ""
-        if not cumulative_source or net_bins:
-            if off_seconds == 0:
-                grid_day_expr = "SUBSTR(grid_dt, 1, 10)"
-            else:
-                grid_day_expr = (
-                    "strftime('%Y-%m-%d', "
-                    f"CAST(strftime('%s', grid_dt) AS INTEGER) + {off_seconds}, "
-                    "'unixepoch')"
+        day_window = "PARTITION BY day ORDER BY grid_dt"
+        if cumulative_source:
+            # Once a bin of the day is unmeasured or has no row, the day's
+            # running total is unknown from there on: summing the rest
+            # would score a perfect forecast as over-predicting. Bins are
+            # counted by the time elapsed since the day's first row, which
+            # must be the day's first bin, so a 23- or 25-hour day is
+            # complete when it is.
+            cum_value = (
+                f"CASE WHEN COUNT(value) OVER ({day_window}) = "
+                f"(e - FIRST_VALUE(e) OVER ({day_window})) / {interval_sec} + 1 "
+                f"AND FIRST_VALUE(local_sec) OVER ({day_window}) < {interval_sec} "
+                f"THEN SUM(value) OVER ({day_window}) END"
+            )
+            cum_where = ""
+        else:
+            cum_value = f"SUM(value) OVER ({day_window}) * {interval_hours}"
+            cum_where = "WHERE value IS NOT NULL"
+        try:
+            cursor.execute("DROP TABLE IF EXISTS _mlfl_actuals_cum_tmp")
+            cursor.execute(
+                f"""
+                CREATE TEMP TABLE _mlfl_actuals_cum_tmp AS
+                SELECT grid_dt, day, {cum_value} AS value
+                FROM (
+                    SELECT grid_dt, value, e,
+                           (e + {_offset('e')}) % 86400 AS local_sec,
+                           strftime('%Y-%m-%d', e + {_offset('e')},
+                                    'unixepoch') AS day
+                    FROM (
+                        SELECT grid_dt, value,
+                               CAST(strftime('%s', grid_dt) AS INTEGER) AS e
+                        FROM {grid_rel}
+                    )
                 )
-            day_window = f"PARTITION BY {grid_day_expr} ORDER BY grid_dt"
-            if net_bins:
-                # Once a bin of the day is unmeasured or has no row, the
-                # day's running total is unknown from there on: summing the
-                # rest would score a perfect forecast as over-predicting.
-                bin_of_day = (
-                    f"((CAST(strftime('%s', grid_dt) AS INTEGER) + {off_seconds})"
-                    f" % 86400) / {interval_sec} + 1"
-                )
-                cum_value = (
-                    f"CASE WHEN COUNT(value) OVER ({day_window}) = {bin_of_day} "
-                    f"THEN SUM(value) OVER ({day_window}) END"
-                )
-                cum_where = ""
-            else:
-                cum_value = f"SUM(value) OVER ({day_window}) * {interval_hours}"
-                cum_where = "WHERE value IS NOT NULL"
-            try:
-                cursor.execute("DROP TABLE IF EXISTS _mlfl_actuals_cum_tmp")
-                cursor.execute(
-                    f"""
-                    CREATE TEMP TABLE _mlfl_actuals_cum_tmp AS
-                    SELECT grid_dt, {cum_value} AS value
-                    FROM _mlfl_actuals_grid_tmp
-                    {cum_where}
-                    """
-                )
-                cursor.execute(
-                    "CREATE INDEX _mlfl_actuals_cum_tmp_idx "
-                    "ON _mlfl_actuals_cum_tmp(grid_dt)"
-                )
-                actuals_rel = "_mlfl_actuals_cum_tmp"
-            except sqlite3.Error as e:
-                logger.warning(
-                    "Failed to build cumulative actuals grid (non-cumulative "
-                    "source); daily-cumulative accuracy unavailable: %s", e,
-                )
-                return {"error": "could not build cumulative actuals grid"}
+                {cum_where}
+                """
+            )
+            cursor.execute(
+                "CREATE INDEX _mlfl_actuals_cum_tmp_idx "
+                "ON _mlfl_actuals_cum_tmp(grid_dt)"
+            )
+        except sqlite3.Error as e:
+            logger.warning(
+                "Failed to build the running daily total of the actuals; "
+                "daily-cumulative accuracy unavailable: %s", e,
+            )
+            return {"error": "could not build cumulative actuals grid"}
 
-        sql = f"""
+        forecast_part = (
+            "PARTITION BY experiment, model_name, model_version, "
+            "issued_at, target_day"
+        )
+
+        def _forecast_ctes(same_day_only: bool) -> str:
+            same_day = (
+                f"AND {target_day_expr} = {issued_day_expr}"
+                if same_day_only else ""
+            )
+            return f"""
             WITH forecast_base AS (
                 SELECT
                     fl.experiment, fl.model_name, fl.model_version,
                     fl.issued_at, fl.target_dt, fl.lead_minutes,
                     fl.predicted,
-                    strftime('%Y-%m-%d %H:%M:%S',
-                        (CAST(strftime('%s', SUBSTR(fl.issued_at, 1, 19)) AS INTEGER) / ?) * ?,
-                        'unixepoch'
-                    ) AS issued_grid,
                     {issued_day_expr} AS issued_day,
                     {target_day_expr} AS target_day
                 FROM forecast_log fl
                 WHERE fl.experiment = ?
                   AND fl.target_dt <= ?
                   AND fl.issued_at >= ?
+                  {same_day}
                   {model_filter_sql}
+            ),
+            forecast_first AS (
+                SELECT
+                    fb.*,
+                    strftime('%Y-%m-%d %H:%M:%S',
+                        CAST(strftime('%s', MIN(target_dt) OVER ({forecast_part}))
+                             AS INTEGER) - {interval_sec},
+                        'unixepoch'
+                    ) AS seed_grid
+                FROM forecast_base fb
             ),
             forecast_seeded AS (
                 SELECT
-                    fb.*,
-                    CASE WHEN fb.target_day = fb.issued_day
-                         THEN COALESCE(seed_a.value, 0)
+                    ff.*,
+                    CASE WHEN {_day('ff.seed_grid')} = ff.target_day
+                         THEN seed_a.value
                          ELSE 0
                     END AS seed_value
-                FROM forecast_base fb
+                FROM forecast_first ff
                 LEFT JOIN {actuals_rel} seed_a
-                    ON seed_a.grid_dt = fb.issued_grid
+                    ON seed_a.grid_dt = ff.seed_grid
             ),
             forecast_cum AS (
                 SELECT
                     fs.*,
                     fs.seed_value + SUM(predicted) OVER (
-                        PARTITION BY experiment, model_name, model_version,
-                                     issued_at, target_day
+                        {forecast_part}
                         ORDER BY target_dt
                     ) * {pred_scale} AS predicted_cumulative
                 FROM forecast_seeded fs
             )
+            """
+
+        sql = _forecast_ctes(False) + f"""
             SELECT
                 CAST((fc.lead_minutes / ?) * ? AS INTEGER) AS lead_bucket,
                 AVG(ABS(fc.predicted_cumulative - ag.value)) AS mae,
@@ -1808,16 +1893,12 @@ class HistoryDB:
             ORDER BY lead_bucket
         """
 
-        # Param order matches CTE order. Day-bucketing offset (if any)
-        # is inlined into target_day_expr / issued_day_expr above, so
-        # no day params here. The actuals grid is a pre-built temp
-        # table (no params).
-        #  forecast_base seed grid: (interval_sec, interval_sec)
+        # Param order matches CTE order. The day offsets are inlined
+        # above, and the actuals totals are a pre-built temp table.
         #  forecast_base WHERE: (experiment, now_str, cutoff_str,
         #                        *model_filter_param)
         #  outer SELECT: (bucket_min, bucket_min)
         params = (
-            interval_sec, interval_sec,
             experiment, now_str, cutoff_str, *model_filter_param,
             bucket_min, bucket_min,
         )
@@ -1849,41 +1930,7 @@ class HistoryDB:
         end_of_day = {"sample_count": 0}
         try:
             cursor.execute(
-                f"""
-                WITH forecast_base AS (
-                    SELECT
-                        fl.experiment, fl.model_name, fl.model_version,
-                        fl.issued_at, fl.target_dt, fl.lead_minutes,
-                        fl.predicted,
-                        strftime('%Y-%m-%d %H:%M:%S',
-                            (CAST(strftime('%s', SUBSTR(fl.issued_at, 1, 19)) AS INTEGER) / ?) * ?,
-                            'unixepoch'
-                        ) AS issued_grid,
-                        {issued_day_expr} AS issued_day,
-                        {target_day_expr} AS target_day
-                    FROM forecast_log fl
-                    WHERE fl.experiment = ?
-                      AND fl.target_dt <= ?
-                      AND fl.issued_at >= ?
-                      AND {target_day_expr} = {issued_day_expr}
-                      {model_filter_sql}
-                ),
-                forecast_seeded AS (
-                    SELECT fb.*,
-                        COALESCE(seed_a.value, 0) AS seed_value
-                    FROM forecast_base fb
-                    LEFT JOIN {actuals_rel} seed_a
-                        ON seed_a.grid_dt = fb.issued_grid
-                ),
-                forecast_cum AS (
-                    SELECT fs.*,
-                        fs.seed_value + SUM(predicted) OVER (
-                            PARTITION BY experiment, model_name, model_version,
-                                         issued_at, target_day
-                            ORDER BY target_dt
-                        ) * {pred_scale} AS predicted_cumulative
-                    FROM forecast_seeded fs
-                ),
+                _forecast_ctes(True) + f""",
                 last_target_per_issuance AS (
                     SELECT issued_at, target_day,
                            MAX(target_dt) AS last_target_dt
@@ -1929,10 +1976,10 @@ class HistoryDB:
             cursor.execute(
                 f"""
                 WITH daily_max AS (
-                    SELECT SUBSTR(grid_dt, 1, 10) AS day,
-                           MAX(value) AS day_max
+                    SELECT day, MAX(value) AS day_max
                     FROM {actuals_rel}
                     WHERE value IS NOT NULL {typ_guard}
+                      AND day > (SELECT MIN(day) FROM {actuals_rel})
                     GROUP BY day
                 )
                 SELECT AVG(day_max) FROM daily_max
@@ -4299,16 +4346,26 @@ class HistoryDB:
             return df.groupby("grid")["value"].last().sort_index()
 
         def _looks_cumulative(s) -> bool:
-            """Heuristic: a running total is (almost) monotonic non-decreasing
-            between resets, so the vast majority of consecutive diffs are >= 0.
-            A per-interval signal has ~50% negative diffs."""
+            """Heuristic: a running total only rises between resets, so
+            nearly all of its changes are rises. A per-interval signal
+            falls about as often as it rises.
+
+            v2.65.0: judged on the changes alone. A step of zero says
+            nothing: a running total holds flat while nothing is used, and
+            a per-interval series sits at zero overnight or between
+            bursts. Counted as "not a fall", the zeros made a solar
+            forecast in midwinter, and any forecast of an intermittent
+            load, look like a running total, and it was differenced. The
+            price: a total with fewer than four rises per reset is not
+            recognised and needs the running-total option set for it."""
             sd = s.dropna() if s is not None else None
             if sd is None or len(sd) < 6:
                 return False
             d = sd.diff().dropna()
+            d = d[d != 0]
             if d.empty:
                 return False
-            return float((d >= 0).mean()) >= 0.8
+            return float((d > 0).mean()) >= 0.8
 
         def _diff_reset(s):
             full = pd.date_range(s.index.min(), s.index.max(), freq=freq)
@@ -4420,14 +4477,57 @@ class HistoryDB:
         # it is not differenced even for a cumulative experiment.
         net_actuals = actuals_table.startswith(NET_ACTUALS_PREFIX)
         actual_cumulative = target_cumulative and not net_actuals
-        if unit_aware:
+        # v2.65.0: the forecasts are scored against the per-interval
+        # actuals the Forecast Accuracy tab and the bands use, built by the
+        # same call. The last reading of each bin, which this replaces, is
+        # not what a model is trained on: for a power sensor it counted
+        # the variation inside a bin as forecast error, and differencing
+        # it for a counter lost the use recorded after a quiet bin and in
+        # the bin of the reset. ``actual_raw`` remains for the sanity cap
+        # and as the fallback when the grid cannot be built.
+        actual_scored = None
+        actual_drawn_canon = None
+        if self._materialise_actuals_grid(
+            cursor, actuals_table, bucket_min * 60, cutoff_str,
+            increment=actual_cumulative,
+        ):
+            cursor.execute(
+                "SELECT grid_dt, value FROM "
+                + (
+                    "_mlfl_actuals_vals_tmp" if actual_cumulative
+                    else "_mlfl_actuals_grid_tmp"
+                )
+                + " ORDER BY grid_dt"
+            )
+            actual_all = _raw_grid(cursor.fetchall())
+            if actual_cumulative:
+                # A bin whose increment is unknown or negative is not use.
+                actual_all = actual_all.where(actual_all >= 0)
+            # The grid's last bin holds the latest reading and is still
+            # being filled: it is drawn with its value so far and not
+            # scored (the ``complete_only`` rule of
+            # ``_materialise_actuals_grid``).
+            actual_scored = actual_all.iloc[:-1]
+        if actual_scored is not None:
+            def _scored_canon(series):
+                return (
+                    _to_canon(series, t_dim, t_base, False)
+                    if unit_aware else series
+                )
+            actual_canon = _scored_canon(actual_scored)
+            actual_drawn_canon = _scored_canon(actual_all)
+        elif unit_aware:
             actual_canon = _to_canon(actual_raw, t_dim, t_base, actual_cumulative)
         else:
             actual_canon = _legacy_eval(actual_raw, actual_cumulative)
         actual_disp = _display(actual_canon)
-        # Chart-only view of the actuals. Identical to actual_disp unless the
-        # recorder-quiet carry-forward below has something to add.
-        actual_disp_overlay = actual_disp
+        # Chart-only view of the actuals: the scored ones, the bin in
+        # progress, and whatever the recorder-quiet carry-forward below
+        # has to add.
+        actual_disp_overlay = (
+            _display(actual_drawn_canon)
+            if actual_drawn_canon is not None else actual_disp
+        )
 
         # Guard against grossly non-physical logged forecast values. A
         # log-transform inversion that overflows (np.expm1 of a diverged
@@ -4672,7 +4772,24 @@ class HistoryDB:
                     fill_idx = pd.date_range(
                         last_valid + pd.Timedelta(freq), horizon, freq=freq
                     )
-                    if len(fill_idx):
+                    if len(fill_idx) and actual_drawn_canon is not None:
+                        # v2.65.0: held in the space the trace is drawn in,
+                        # so the drawn actuals are the scored ones with a
+                        # tail added. A counter held flat records no use;
+                        # any other sensor holds its last reading. DISPLAY
+                        # ONLY, as below.
+                        if actual_cumulative:
+                            held = pd.Series(0.0, index=fill_idx)
+                        else:
+                            held = _scored_canon(pd.Series(
+                                float(actual_raw.loc[last_valid]), index=fill_idx,
+                            ))
+                        carried_canon = pd.concat([actual_drawn_canon, held])
+                        carried_canon = carried_canon[
+                            ~carried_canon.index.duplicated(keep="first")
+                        ].sort_index()
+                        actual_disp_overlay = _display(carried_canon)
+                    elif len(fill_idx):
                         held = pd.Series(float(actual_raw.loc[last_valid]), index=fill_idx)
                         carried_raw = pd.concat([actual_raw, held])
                         carried_raw = carried_raw[

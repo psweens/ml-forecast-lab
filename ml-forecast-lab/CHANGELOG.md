@@ -1,5 +1,92 @@
 # Changelog
 
+## 2.65.0
+
+**After updating:** nothing retrains. The figures on the Forecast Accuracy
+and Forecast Comparison tabs can move, because both tabs now measure
+forecasts against the same per-interval values the models are trained on.
+
+### Fixed
+
+**Forecasts of a running total no longer dip at the start of each interval.**
+
+- A forecast made part-way through an interval took the use recorded so far
+  as that interval's whole use, so the intervals that follow were forecast
+  too low. The earlier in the interval, the lower.
+- This affected every experiment with **Cumulative source** on. In a test
+  on a simulated house meter the next interval was forecast about a third
+  too low on average, and about half too low in the first five minutes.
+- The app now fills in the rest of the interval in progress, at the rate
+  of the interval before it, before it forecasts. In the same test that
+  halved the shortfall.
+- Forecasts for more than an hour or two ahead barely change, and neither
+  do meters that move in occasional bursts, such as hot water.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-accuracy-and-comparison.md)
+
+**The end-of-today total ends at your midnight when `timezone` is not set.**
+
+- For a running total that resets daily, `sensor.mlfl_<name>_cumulative`
+  ended the day at midnight UTC unless `timezone` was set in `mlfl.yaml`.
+  Away from UTC the total could be several hours of use short or long.
+- While `timezone` is left at `UTC`, this total now follows Home
+  Assistant's time zone. Experiments with `load_subtract` still use the
+  setting.
+- Set `timezone` to your own zone all the same: time-of-day features and
+  the other daily checks only follow the setting. The log reminds you at
+  start if it is missing.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-accuracy-and-comparison.md)
+
+**Daily cumulative accuracy is right for meters that sit still, and across clock changes.**
+
+- On the Forecast Accuracy tab, the **Daily cumulative** view showed large
+  errors for a good forecast when the sensor had not changed in the
+  interval the forecast was made in, and no end-of-day figure when it had
+  not changed just before midnight.
+- This affected running totals that move rarely or in coarse steps, such as
+  hot-water and EV charger meters.
+- For up to a month after the clocks changed, earlier days were cut at the
+  wrong hour, and a good forecast looked badly wrong.
+- The view now adds up the use in each interval of your local day. A day
+  whose history does not start at midnight is left out.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-accuracy-and-comparison.md)
+
+**Forecast Comparison scores forecasts against the same values as the Forecast Accuracy tab.**
+
+- For a sensor in W or kW, forecasts were compared with the last reading in
+  each interval instead of the interval's average, so an exact forecast
+  showed an error.
+- For a running total, the use recorded after a quiet interval, and in the
+  interval of the midnight reset, was missing from the actuals. An exact
+  forecast appeared to read high.
+- Both now use the per-interval values of the Forecast Accuracy tab. The
+  newest interval, which is still filling, is drawn on the chart and not
+  scored.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-accuracy-and-comparison.md)
+
+**The accuracy rating no longer depends on how often a sensor reports.**
+
+- On the Forecast Accuracy tab, "% of typical" and the Good, Fair or Poor
+  rating divided the error by the average of the sensor's raw readings.
+- A sensor in W or kW that reports more often while something is running
+  had too high a typical value, so its rating looked better than it was. In
+  one test the same error read 20% instead of 48%.
+- The typical value is now the average over the intervals the forecasts are
+  scored on. Sensors that report at a steady rate, and running totals, are
+  not affected.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-accuracy-and-comparison.md)
+
+**A solar forecast is no longer mistaken for a running total in winter.**
+
+- With **Is cumulative?** left on automatic, an external forecast in kWh
+  per interval was treated as a running total whenever most intervals were
+  zero. An exact forecast then scored worse than a poor one.
+- This affected solar forecasts on short winter days and forecasts of
+  anything that is off most of the time.
+- The automatic check now ignores intervals in which nothing changes.
+- If your external forecast is a running total that rises only a few times
+  a day, set **Is cumulative?** to **Yes**.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-accuracy-and-comparison.md)
+
 ## 2.64.0
 
 **After updating:** every experiment retrains once, on its first run after

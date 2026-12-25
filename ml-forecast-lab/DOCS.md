@@ -34,7 +34,7 @@ The app searches these in order: explicit `--config-path` (development only) →
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `timezone` | string | `UTC` | IANA timezone for temporal features (hour, day-of-week, holiday). Set it to your home's timezone. |
+| `timezone` | string | `UTC` | IANA timezone for temporal features (hour, day-of-week, holiday) and for where a day begins. Set it to your home's timezone. While it is left at `UTC` and Home Assistant is in another time zone, the end-of-today total of a `reset_daily` running total ends its day at Home Assistant's midnight (not with `load_subtract`), and the log reminds you at start to set it, because everything else still uses UTC days. |
 | `forecast_every_minutes` | int | `30` | How often the production cycle runs inference and publishes sensor updates. |
 | `retrain_every_hours` | float | `24.0` | How often the production model retrains from scratch on fresh history. |
 | `update_every_minutes` | int | `5` | Legacy alias for `forecast_every_minutes`. Kept for backwards compatibility. |
@@ -258,7 +258,7 @@ Compare this app's forecast against up to **five third-party forecasts of the sa
 | `value_key` | string | `null` | `attribute` mode only — the value key inside each trajectory entry (e.g. `pv_estimate`). `null` auto-detects. |
 | `scale` | float | `null` | Optional multiplier override. Usually unnecessary — base units (W/kW/MW, Wh/kWh/MWh) are reconciled automatically from each forecast's unit. |
 | `unit` | `W` \| `kW` \| `MW` \| `Wh` \| `kWh` \| `MWh` | `null` | The unit of the forecast's values. `null` uses the sensor's HA unit. Set it in `attribute` mode when the forecast entries are in a different unit from the sensor's state — a sensor whose state is today's total in kWh while each entry is average power in kW needs `unit: kW`. |
-| `is_cumulative` | bool | `null` | Override for whether the sensor is a running total. `null` auto-detects the cumulative shape (and differences it before comparison). |
+| `is_cumulative` | bool | `null` | Override for whether the sensor is a running total. `null` decides from the forecast's own values (and differences a running total before comparison): a running total rises between resets and hardly ever falls, and intervals where it does not change are ignored. A total that rises fewer than four times between resets is not recognised, so set `true` for it. |
 | `label` | string | `null` | Friendly name in the tab's chart/legend. |
 
 The comparison is **unit-aware**: it takes each forecast's `unit` (or, when unset, its sensor's HA `unit_of_measurement`) and converts everything into a common space, so a cumulative **kWh** energy sensor lines up correctly against an instantaneous **kW** power target with no manual setup (cumulative shape is differenced; power↔energy is reconciled via the interval length and base units). When a unit isn't a recognised power/energy unit, the series is left raw and a scale-mismatch guard warns rather than guessing.

@@ -196,8 +196,11 @@ class TestAccuracyLeadTime:
         assert max(r_all["lead_time_curve"]["mae"]) > 100
 
     def test_typical_interval_demand_mode_aware(self, db, actuals_monotonic):
-        # Raw typical = mean |value| across the actuals in the window.
-        # The monotonic 0..191 series has mean 95.5.
+        # Raw typical = mean |value| across the per-interval actuals the
+        # forecasts are scored against (v2.65.0; it was the mean of the
+        # stored readings). The monotonic 0..191 series has one reading
+        # per bin and its last bin is still in progress, so 0..190:
+        # mean 95.0.
         # Increment typical = mean |increment| across the per-bin
         # increments: the first bin is NULL and every other one is +1
         # → 1.0.
@@ -212,7 +215,7 @@ class TestAccuracyLeadTime:
             "exp", actuals_monotonic, max_age_days=GENEROUS_WINDOW,
             evaluation_mode="increment", model_name="lgb",
         )
-        assert r_raw["typical_interval_demand"] == pytest.approx(95.5, rel=1e-3)
+        assert r_raw["typical_interval_demand"] == pytest.approx(95.0, rel=1e-3)
         assert r_inc["typical_interval_demand"] == pytest.approx(1.0, rel=1e-3)
 
 

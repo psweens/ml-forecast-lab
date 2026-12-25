@@ -1,9 +1,9 @@
 """Hyperparameter tuning, and what the production fit shares with the benchmark (v2.59.0).
 
 Each property below is one the project documents or that holds by
-definition. The ones the app does not meet yet are marked ``xfail`` with
-``strict=True``: the suite stays green while the behaviour is wrong and
-fails as soon as it is right, so the marker is removed with the fix.
+definition. Each one the app did not meet was marked ``xfail`` with
+``strict=True`` until its fix, and the marker was removed with it; the
+app meets them all since v2.64.0.
 
 Tuning (met since v2.62.0):
 

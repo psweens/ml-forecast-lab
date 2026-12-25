@@ -12,26 +12,26 @@ Fixed in v2.60.0 (live up to v2.59.0):
   the issue time and the next grid bin, and counted slots that were already
   over on top of a reading that included them.
 
-Defects pinned (all live in v2.59.0; each is an ``xfail`` until it is fixed):
+Fixed in v2.65.0 (live up to v2.64.0; each was a strict ``xfail`` until its
+fix):
 
-- The same total ends the day at midnight in the app's own ``timezone``,
-  which ships as UTC, although Home Assistant's zone is known.
-- Daily running-total accuracy cuts every day in the window with today's UTC
-  offset, so the days before a clock change end an hour late or early.
-- Daily running-total accuracy starts a forecast from 0 when the counter
-  logged nothing in the issue bin, and reads the day's last total from a bin
-  average that can straddle the reset.
-- The Forecast Comparison takes a per-interval solar energy forecast for a
-  running total when days are short, and ranks a perfect one last.
-- The Forecast Comparison drops the use a cumulative counter records after a
-  quiet bin or in the bin of its reset.
-- The Forecast Comparison scores power against the last reading of each bin,
+- The same total ended the day at midnight in the app's own ``timezone``,
+  which ships as UTC, although Home Assistant's zone was known.
+- Daily running-total accuracy cut every day in the window with today's UTC
+  offset, so the days before a clock change ended an hour late or early.
+- Daily running-total accuracy started a forecast from 0 when the counter
+  logged nothing in the issue bin, and read the day's last total from a bin
+  average that could straddle the reset.
+- The Forecast Comparison took a per-interval solar energy forecast for a
+  running total when days were short, and ranked a perfect one last.
+- The Forecast Comparison dropped the use a cumulative counter records after
+  a quiet bin or in the bin of its reset.
+- The Forecast Comparison scored power against the last reading of each bin,
   where the model is trained on the bin's mean.
-- The typical level that "% of typical" divides by averages raw readings, so
-  it depends on how often the sensor logs.
+- The typical level that "% of typical" divides by averaged raw readings, so
+  it depended on how often the sensor logs.
 
-Tests without the marker are controls: the same check with the trigger taken
-away.
+The other tests are controls: the same check with the trigger taken away.
 """
 from __future__ import annotations
 
@@ -392,9 +392,6 @@ class TestEndOfTodayInHomeAssistantsZone:
         ("America/Los_Angeles", datetime(2026, 11, 11, 4, 0, tzinfo=timezone.utc)),
     ]
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "With timezone left at its default the end-of-today total runs to UTC "
-        "midnight, and nothing says that Home Assistant's zone differs."))
     @pytest.mark.parametrize("zone,issued", CASES)
     def test_default_timezone_ends_the_day_at_local_midnight_or_warns(
             self, monkeypatch, caplog, zone, issued):
@@ -473,9 +470,6 @@ class TestAccuracyAcrossAClockChange:
         assert eod["sample_count"] >= 40
         return eod
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "Days before a clock change are cut with the current UTC offset, so "
-        "their end-of-day total is read just after the counter has reset."))
     def test_exact_forecast_over_a_window_with_a_clock_change(
             self, db, tmp_path, monkeypatch):
         eod = self._end_of_day(
@@ -523,9 +517,6 @@ class TestDailyRunningTotalAccuracy:
                 )
         return self._score(db, table)
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "A forecast issued in a bin without a counter reading is scored as if "
-        "nothing had been used that day."))
     def test_quiet_counter_scores_an_exact_forecast_at_zero(self, db, monkeypatch):
         curve = self._score_hot_water(db, monkeypatch)["lead_time_curve"]
         assert curve["mae"], "no lead was scored"
@@ -534,9 +525,6 @@ class TestDailyRunningTotalAccuracy:
             f"{dict(zip(curve['lead_minutes'], curve['mae']))}"
         )
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "The end-of-day error has no samples when the counter does not move in "
-        "the last bin of the day."))
     def test_quiet_counter_has_an_end_of_day_error(self, db, monkeypatch):
         eod = self._score_hot_water(db, monkeypatch)["end_of_day"]
         assert eod["sample_count"] >= 20
@@ -559,9 +547,6 @@ class TestDailyRunningTotalAccuracy:
             )
         return self._score(db, table, interval, offset)["end_of_day"]
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "In a half-hour zone the last hourly bin of the day averages readings "
-        "from before and after the counter's reset."))
     def test_reset_inside_the_last_bin_of_the_day(self, db, monkeypatch):
         eod = self._score_steady(db, monkeypatch, "Asia/Kolkata", 60, 5.5)
         assert eod["sample_count"] >= 40
@@ -648,9 +633,6 @@ class TestComparisonOfASolarForecast:
         )
         assert h2h["winner"] == "external"
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "A per-interval solar forecast is mostly night zeros on short days and "
-        "is taken for a running total, so an exact one is scored as wrong."))
     @pytest.mark.parametrize("daylight_hours", [8, 9])
     def test_exact_forecast_wins_on_short_days(self, db, monkeypatch, daylight_hours):
         self._assert_exact_external_wins(*self._run(db, monkeypatch, daylight_hours))
@@ -694,16 +676,10 @@ class TestComparisonOnACumulativeTarget:
         scored = pd.Series(res["overlay"]["actual_scored"], dtype=float)
         return float(scored.sum()) / len(self.DAYS)
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "The comparison leaves out the use a counter records after a quiet "
-        "bin, so its actuals add up to less than the counter counted."))
     def test_actuals_add_up_to_the_counters_use(self, db, monkeypatch):
         res = self._run(db, monkeypatch, "per_interval", dense=False)
         assert self._recorded_use(res) == pytest.approx(HOT_WATER_DAY, rel=0.02)
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "In the running-total view an exact forecast is scored as reading high, "
-        "because the use after quiet bins is missing from the actuals."))
     def test_exact_forecast_has_no_error_in_the_running_total_view(self, db, monkeypatch):
         app = self._run(db, monkeypatch, "cumulative", dense=False)["app_self"]
         assert app["mae"] <= 0.02 * HOT_WATER_DAY, (
@@ -738,9 +714,6 @@ class TestComparisonOnAPowerTarget:
             EXP, table, max_age_days=30, interval_minutes=INTERVAL, evaluation_mode="raw")
         return res["app_self"], accuracy["lead_time_curve"]["mae"], float(mean.mean())
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "The comparison scores a power forecast against the last reading in "
-        "each bin instead of the bin's mean, which the model is trained on."))
     def test_forecast_of_the_bin_mean_has_no_error(self, db, monkeypatch):
         app, accuracy_mae, typical = self._run(db, monkeypatch, heater_minutes=10)
         assert app["mae"] <= 0.02 * typical, (
@@ -788,9 +761,6 @@ class TestTypicalLevel:
             evaluation_mode="raw",
         )["typical_interval_demand"]
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "The typical level averages raw readings, so a sensor that logs more "
-        "often while active has its errors divided by too large a number."))
     def test_typical_level_is_the_mean_over_intervals(self, db, monkeypatch):
         typical = self._typical(db, monkeypatch, active_seconds=10)
         assert typical == pytest.approx(self.MEAN, rel=0.05)

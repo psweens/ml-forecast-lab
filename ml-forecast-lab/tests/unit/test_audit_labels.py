@@ -5,8 +5,7 @@ of each grid interval can be worked out by hand and compared with the label
 the app trains on, scores against, or feeds to a model.
 
 Defects pinned (all live in v2.59.0). Each was a strict ``xfail`` until its
-fix; all are fixed since v2.64.0 except the interval in progress, which
-still carries the marker:
+fix: the interval in progress in v2.65.0, the others in v2.64.0.
 
 - Home Assistant records a sensor only when its value changes, but a power
   target's interval label is the plain mean of the recorded rows. A load that
@@ -453,9 +452,6 @@ def _assert_two_minutes_change_nothing(trained, backend, cumulative):
     )
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "the interval in progress is fed to the model as a complete one, so a "
-    "counter's forecast drops whenever it is issued early in an interval"))
 @pytest.mark.parametrize("backend", sorted(BACKENDS))
 def test_counter_forecast_does_not_drop_early_in_an_interval(trained, backend):
     _assert_two_minutes_change_nothing(trained, backend, cumulative=True)
