@@ -2574,6 +2574,26 @@ class MLForecastLabApp:
             return names[0]
         return ", ".join(names[:-1]) + " and " + names[-1]
 
+    def _drop_queued_retrains(self, experiment_name: str) -> int:
+        """Remove *experiment_name*'s scheduled retrains still on
+        ``_retrain_queue`` (not yet taken by the consumer); return how
+        many (v2.63.0, Stop Training).
+
+        Synchronous, so the consumer cannot take an entry between the read
+        and the refill. The other entries keep their order; each removed
+        entry gets the ``task_done`` the consumer would have given it.
+        ``_next_retrain_per_exp`` is left alone: the period is skipped.
+        """
+        entries = self._retrain_queue._queue
+        kept = [cfg for cfg in entries if cfg.name != experiment_name]
+        removed = len(entries) - len(kept)
+        if removed:
+            entries.clear()
+            entries.extend(kept)
+            for _ in range(removed):
+                self._retrain_queue.task_done()
+        return removed
+
     async def _stop_training(self, experiment_name: str) -> bool:
         """Stop every training job of one experiment (Stop Training).
 
@@ -2586,6 +2606,12 @@ class MLForecastLabApp:
           holds while it waits on that lock (``_retrain_waiting``). It has
           no task yet, so it is marked stopped, and the consumer skips it
           once it gets the lock;
+        - a scheduled retrain still on ``_retrain_queue``, not yet taken
+          by the consumer: removed (``_drop_queued_retrains``). Left there,
+          it started once the lock was free, for a lab experiment a whole
+          benchmark of the experiment just stopped. The scheduler's timer
+          is not reset, so that retrain period is skipped, as for a
+          cancelled running retrain;
         - a UI benchmark pipeline in ``appstate._pipeline_tasks``;
         - the jobs started from the web UI (``_ui_jobs``): Retrain and the
           routes that retrain (promote, apply tuning, apply covariate best,
@@ -2606,11 +2632,10 @@ class MLForecastLabApp:
         Only the cooperative cancel flags of the runs in the tasks being
         cancelled are set; a job Stop leaves alone (another experiment's,
         or a run in a task none of these registries holds) carries on
-        unharmed. A scheduled retrain still in ``_retrain_queue`` is left
-        there: it has not started, and dropping it would skip a whole
-        retrain period.
+        unharmed.
 
-        Returns True when anything was cancelled or marked stopped.
+        Returns True when anything was cancelled, marked stopped or
+        removed from the queue.
         """
         appstate = self.web_app.state.appstate if self.web_app is not None else None
         candidates = [("scheduled retrain", self._running_tasks.get(experiment_name))]
@@ -2638,6 +2663,12 @@ class MLForecastLabApp:
                 and not waiting["stopped"]):
             waiting["stopped"] = True
             labels.append("waiting scheduled retrain")
+        # v2.63.0: and its entries still on the queue, before the first
+        # await below: once the cancels release the lock the consumer
+        # would take them.
+        labels.extend(
+            ["queued scheduled retrain"] * self._drop_queued_retrains(experiment_name)
+        )
         if not labels:
             return False
         # Set the cooperative cancel flags FIRST: cancelling the asyncio

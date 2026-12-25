@@ -33,6 +33,19 @@ Defects the same review found, also pinned here:
 - A cancelled scheduled retrain that had dropped the previous model
   (production model changed) left the experiment with no model until the
   next retrain; the v2.52.7 restore ran on failure only.
+
+The final review added two more:
+
+- A scheduled retrain of X still on ``_retrain_queue`` (queued behind
+  another experiment's while the consumer was busy) was left there and
+  started once the lock was free: for a lab experiment, a whole benchmark
+  of the experiment just stopped. Stop now removes X's entries, every mode,
+  keeping the others' order and marking each removed entry done; the
+  retrain timer is not reset, so that period is skipped.
+- Tuning's baseline fit ran on the event-loop thread, so no Stop was
+  served until it ended. v2.62.0 runs it in the executor; pinned here that
+  Stop is served mid-baseline, stops its thread through the run's cancel
+  flag and leaves the tuning result failed.
 """
 
 from __future__ import annotations
@@ -1099,6 +1112,104 @@ class TestThroughTheRoutes:
         asyncio.run(scenario())
 
 
+# --- a scheduled retrain still on the retrain queue -----------------------
+
+
+class TestQueuedScheduledRetrain:
+    """X's retrain timer fired while the consumer was busy, so X's entry is
+    still on ``_retrain_queue``, not yet taken. Left there, it started once
+    the lock was free: for a lab experiment, a whole benchmark of the
+    experiment the user had just stopped (final review, stop-0)."""
+
+    def test_queued_lab_benchmark_does_not_run_after_stop(self, caplog):
+        """The reviewer's probe, through the real routes, consumer and
+        ``_retrain_single``: Run Benchmark on X holds the lock, the
+        consumer holds OTHER's scheduled retrain waiting on it, and X's
+        timer queues X behind OTHER. Then Stop Training on X."""
+        async def scenario():
+            app, st, client = await _with_web(_exp(NAME), _exp(OTHER))
+            rec: dict = {}
+            _stub_benchmark(app, rec)
+            scheduled: list = []
+            real_single = app._retrain_single
+
+            async def _single(exp_cfg):
+                scheduled.append(exp_cfg.name)
+                if exp_cfg.name == OTHER:
+                    return None
+                return await real_single(exp_cfg)
+            app._retrain_single = _single
+            due = pd.Timestamp("2026-12-25 18:00", tz="UTC").to_pydatetime()
+            app._next_retrain_per_exp[NAME] = due
+            try:
+                assert (await client.post(f"/experiment/{NAME}/run-benchmark")).status_code == 202
+                await _turns()
+                assert rec["bench"] == [NAME] and app._training_lock.locked()
+                await app._retrain_queue.put(_exp(OTHER))
+                app._spawn(app._retrain_queue_consumer())
+                await _turns()
+                assert app._retrain_waiting["name"] == OTHER
+                assert NAME not in app._running_tasks
+                await app._retrain_queue.put(_exp(NAME))   # X's timer fires
+
+                with caplog.at_level(logging.INFO, logger="ml_forecast_lab.main"):
+                    r = (await client.post(f"/experiment/{NAME}/stop-training")).json()
+                    await _turns(80)
+                assert r == {"success": True}, r
+                assert rec["bench"] == [NAME], (
+                    f"a benchmark of {NAME} started after Stop: {rec['bench']}"
+                )
+                # OTHER's retrain, ahead of it, still ran; the queue drained.
+                assert scheduled == [OTHER]
+                assert app._retrain_queue.empty()
+                assert app._retrain_queue._unfinished_tasks == 0
+                assert not app._retrain_consumer_running
+                assert not st.is_benchmark_running(NAME)
+                assert not app._training_lock.locked()
+                # The timer is not reset: this retrain period is skipped.
+                assert app._next_retrain_per_exp[NAME] is due
+                assert _stop_lines(caplog) == [
+                    f"Cancelled training for {NAME}: "
+                    f"benchmark pipeline and queued scheduled retrain"
+                ]
+            finally:
+                await _teardown(app, st, client)
+
+        asyncio.run(scenario())
+
+    def test_only_its_entries_are_removed_in_order(self, caplog):
+        """Every mode; the other entries keep their order and each removed
+        entry is marked done once, so the queue still joins."""
+        async def scenario():
+            app, _ = _make_app()
+            third = "stop_all_jobs_third"
+            for cfg in (_exp(OTHER), _prod(NAME), _exp(third), _exp(NAME)):
+                await app._retrain_queue.put(cfg)
+
+            with caplog.at_level(logging.INFO, logger="ml_forecast_lab.main"):
+                assert await app._stop_training(NAME) is True
+            assert [c.name for c in app._retrain_queue._queue] == [OTHER, third]
+            assert app._retrain_queue._unfinished_tasks == 2
+            assert _stop_lines(caplog) == [
+                f"Cancelled training for {NAME}: queued scheduled retrain (2)"
+            ]
+            # Nothing of NAME's left: a second Stop finds nothing to stop.
+            assert await app._stop_training(NAME) is False
+            assert app._retrain_queue._unfinished_tasks == 2
+
+            ran: list = []
+
+            async def _single(exp_cfg):
+                ran.append(exp_cfg.name)
+            app._retrain_single = _single
+            consumer = asyncio.create_task(app._retrain_queue_consumer())
+            await asyncio.wait_for(app._retrain_queue.join(), 2)
+            await asyncio.wait_for(consumer, 2)
+            assert ran == [OTHER, third]
+
+        asyncio.run(scenario())
+
+
 class TestJobRegistry:
     def test_a_finished_job_removes_only_itself(self, caplog):
         async def scenario():
@@ -1148,6 +1259,42 @@ class TestExecutorThread:
                 assert epochs_stub.worker_epochs == [0]
                 tr = st.tuning_results[NAME]
                 assert tr.status == "failed" and tr.trials == []
+            finally:
+                await _teardown(app, st, client)
+
+        asyncio.run(scenario())
+
+    def test_stop_during_the_baseline_fit_stops_it(self, epochs_stub, caplog):
+        """Tuning's default-parameter (baseline) fit ran on the event-loop
+        thread before v2.62.0, so no Stop (nor any other request) was
+        served until it ended (final review, stop-2). It now runs in the
+        executor, and the run's cancel flag exists before it, so Stop is
+        served mid-fit and reaches the baseline's thread too."""
+        on_loop: list = []
+
+        class _Baseline(epochs_stub):
+            def fit(self, X, y, **kw):
+                on_loop.append(threading.current_thread() is threading.main_thread())
+                return super().fit(X, y, **kw)
+
+        async def scenario():
+            app, st, client = await _with_stub_model(_Baseline)
+            schema = {"level": {"type": "float", "min": 0.0, "max": 1.0, "default": 0.0}}
+            try:
+                with caplog.at_level(logging.INFO, logger="ml_forecast_lab.main"):
+                    task = st.spawn(st.tuning_callback(NAME, "epochs_stub", 4, "random", schema))
+                    # Stop returns while the baseline's thread is still held.
+                    await _stop_mid_fit(app, epochs_stub, task)
+                # The one fit was the baseline, in a worker thread, and it
+                # stopped at its first epoch; no trial started.
+                assert on_loop == [False]
+                assert epochs_stub.worker_epochs == [0]
+                assert not any("starting: params=" in r.getMessage() for r in caplog.records)
+                tr = st.tuning_results[NAME]
+                assert tr.status == "failed"
+                assert tr.error_message == "Stopped with Stop Training"
+                assert tr.default_objective is None and tr.trials == []
+                assert not app._training_lock.locked()
             finally:
                 await _teardown(app, st, client)
 
