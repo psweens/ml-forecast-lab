@@ -6,7 +6,8 @@ and transformations into a single coherent set of functions.
 """
 
 import logging
-from typing import Any, Literal, Mapping, Optional, Sequence, Tuple
+from dataclasses import dataclass, field
+from typing import Any, List, Literal, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -442,6 +443,199 @@ def cumulative_to_interval(
     diffs_adj.iloc[0] = 0
 
     return diffs_adj.astype('float64')
+
+
+# v2.60.0: a daily counter (source_is_cumulative + reset_daily) that has
+# held a nonzero reading past local midnight is stuck, not quiet, but only if
+# its own history shows it normally changes soon after midnight: some healthy
+# counters report the reset only with the day's first use, hours later. A
+# midnight is "on time" when the counter changed (reset or rose) within
+# DAILY_RESET_ON_TIME_MINUTES of it (or one grid interval, if longer); the
+# counter is judged punctual when at least DAILY_RESET_MIN_MIDNIGHTS
+# midnights could be judged and DAILY_RESET_ON_TIME_SHARE of them were on
+# time. Late midnights that end at the same change are one outage and are
+# counted once, so a long outage does not hide itself by making the counter
+# look lazy. Fixed constants, not config knobs.
+DAILY_RESET_ON_TIME_MINUTES = 60
+DAILY_RESET_MIN_MIDNIGHTS = 3
+DAILY_RESET_ON_TIME_SHARE = 0.8
+# A reading this close to zero needs no reset, so holding it is fine.
+_STUCK_ZERO_TOL = 1e-9
+
+
+@dataclass
+class StuckCounterReport:
+    """What ``find_stuck_daily_counter`` found.
+
+    ``latency`` is how soon after local midnight the counter normally
+    changes, or None when it is not shown to change promptly (too few
+    midnights, or too many late ones); then ``spans`` is empty. ``spans``
+    are ``[start, end)`` in naive UTC, merged; ``end`` None means still
+    stuck at ``now``. ``open_since`` / ``held_value`` describe that open
+    span, if any.
+    """
+
+    latency: Optional[pd.Timedelta] = None
+    spans: List[Tuple[pd.Timestamp, Optional[pd.Timestamp]]] = field(default_factory=list)
+    judged: int = 0
+    on_time: int = 0
+    open_since: Optional[pd.Timestamp] = None
+    held_value: Optional[float] = None
+
+
+def _same_reading(a: float, b: float) -> bool:
+    return abs(a - b) <= 1e-9 * max(1.0, abs(b))
+
+
+def _local_midnights_utc(first: pd.Timestamp, last: pd.Timestamp, tz) -> pd.DatetimeIndex:
+    """The first instant of every local calendar day in ``(first, last]``,
+    as naive UTC. A midnight that does not exist (clocks go forward at
+    00:00) is the first instant of that date; an ambiguous one is the
+    earlier of the two."""
+    lo = first.tz_localize("UTC").tz_convert(tz).date()
+    hi = last.tz_localize("UTC").tz_convert(tz).date()
+    days = pd.date_range(lo, hi, freq="D")
+    out = []
+    for d in days:
+        m = pd.Timestamp(d).tz_localize(
+            tz, nonexistent="shift_forward", ambiguous=True,
+        ).tz_convert("UTC").tz_localize(None)
+        if first < m <= last:
+            out.append(m)
+    return pd.DatetimeIndex(out)
+
+
+def find_stuck_daily_counter(
+    ds,
+    values,
+    tz,
+    interval_minutes: int,
+    now,
+    live_value: Optional[float] = None,
+) -> StuckCounterReport:
+    """Spans in which a daily-reset counter was stuck rather than quiet.
+
+    v2.60.0. HA records a state only when it changes, so a counter that logs
+    nothing for hours is normally just idle, and the fetch path carries its
+    last reading forward. A ``reset_daily`` counter holding a nonzero
+    reading past local midnight is different when the counter normally
+    changes soon after midnight: then it has stopped reporting, and the
+    readings it held are not zero use. Counters that report their reset
+    only with the day's first use (common for hot-water and boiler meters)
+    are not judged punctual, so nothing is returned for them.
+
+    ``ds`` are the recorder's reading times as naive UTC (the carry-forward
+    synthetics must not be included), ``values`` the readings, ``tz`` the
+    local zone whose midnight the counter resets at, ``now`` naive UTC.
+    ``live_value`` is HA's current state when the caller read it: if it
+    differs from the held reading, the counter has moved and the recorder
+    has not caught up, so the current stretch is not reported as stuck.
+
+    For each local midnight M after the first reading, with v0 the last
+    reading before M: a counter at zero (|v0| <= 1e-9) is skipped; otherwise
+    its change is the first reading at or after M that differs from v0.
+    Midnights with a change are judged, and on time when the change came
+    within the on-time limit; late midnights sharing one change (a single
+    multi-day outage) count as one. Given a punctual counter, with ``latency`` the
+    latest on-time delay, M is missed when there is no change by
+    M + latency + one interval; its span runs from M to the change, or is
+    open when there is none yet (and ``now`` is past that deadline).
+    """
+    report = StuckCounterReport()
+    ts = pd.to_datetime(pd.Series(ds)).reset_index(drop=True)
+    if getattr(ts.dt, "tz", None) is not None:
+        ts = ts.dt.tz_convert("UTC").dt.tz_localize(None)
+    vals = pd.to_numeric(pd.Series(values), errors="coerce").reset_index(drop=True)
+    keep = ts.notna() & vals.notna()
+    order = np.argsort(ts[keep].to_numpy(), kind="stable")
+    t = ts[keep].to_numpy()[order]
+    v = vals[keep].to_numpy(dtype="float64")[order]
+    if len(t) < 2:
+        return report
+    now_ts = pd.Timestamp(now)
+    if now_ts.tzinfo is not None:
+        now_ts = now_ts.tz_convert("UTC").tz_localize(None)
+    step = pd.Timedelta(minutes=int(interval_minutes))
+
+    # Run-length bookkeeping: change_at holds every index whose reading
+    # differs from the one before it, so the first change after row i is
+    # change_at[searchsorted(change_at, i, 'right')].
+    diff = np.abs(np.diff(v)) > 1e-9 * np.maximum(1.0, np.abs(v[:-1]))
+    change_at = np.flatnonzero(diff) + 1
+
+    midnights = _local_midnights_utc(pd.Timestamp(t[0]), now_ts, tz)
+    rows = []  # (M, v0, change time or None)
+    for m in midnights:
+        k = int(np.searchsorted(t, m.to_datetime64(), side="left"))
+        if k == 0:
+            continue
+        v0 = float(v[k - 1])
+        if abs(v0) <= _STUCK_ZERO_TOL:
+            continue
+        c = int(np.searchsorted(change_at, k - 1, side="right"))
+        change = pd.Timestamp(t[change_at[c]]) if c < len(change_at) else None
+        rows.append((m, v0, change))
+
+    limit = max(pd.Timedelta(minutes=DAILY_RESET_ON_TIME_MINUTES), step)
+    on_time = [ch - m for m, _, ch in rows if ch is not None and ch - m <= limit]
+    late = {ch for m, _, ch in rows if ch is not None and ch - m > limit}
+    judged = len(on_time) + len(late)
+    report.judged, report.on_time = judged, len(on_time)
+    if (judged < DAILY_RESET_MIN_MIDNIGHTS
+            or len(on_time) < DAILY_RESET_ON_TIME_SHARE * judged):
+        return report
+    report.latency = max(on_time)
+
+    spans = []
+    for m, v0, change in rows:
+        deadline = m + report.latency + step
+        if change is not None:
+            if change > deadline:
+                spans.append((m, change, v0))
+        elif now_ts > deadline and (
+                live_value is None or _same_reading(float(live_value), v0)):
+            spans.append((m, None, v0))
+
+    merged: list = []
+    for start, end, v0 in sorted(spans, key=lambda x: x[0]):
+        if merged:
+            p_start, p_end, p_v0 = merged[-1]
+            if p_end is None or start < p_end:
+                new_end = None if (p_end is None or end is None) else max(p_end, end)
+                merged[-1] = (p_start, new_end, p_v0)
+                continue
+        merged.append((start, end, v0))
+    report.spans = [(s0, e0) for s0, e0, _ in merged]
+    for s0, e0, v0 in merged:
+        if e0 is None:
+            report.open_since, report.held_value = s0, v0
+    return report
+
+
+def mask_stuck_spans(
+    series: pd.Series,
+    spans: Sequence[Tuple[pd.Timestamp, Optional[pd.Timestamp]]],
+    freq: str,
+) -> Tuple[pd.Series, List[int]]:
+    """Set the grid bins inside each stuck span to NaN (unmeasured).
+
+    v2.60.0. A bin ``b`` is masked when ``b >= start`` and, for a closed
+    span, ``b`` is before the bin holding the change that ended it: a bin
+    that straddles the midnight keeps its value, and so does the bin the
+    change is recorded in. Returns the series and the bins masked per span.
+    """
+    if not spans or series.empty:
+        return series, [0 for _ in spans]
+    out = series.copy()
+    idx = out.index
+    counts = []
+    for start, end in spans:
+        mask = idx >= start
+        if end is not None:
+            mask &= idx < pd.Timestamp(end).floor(freq)
+        counts.append(int(mask.sum()))
+        out[mask] = np.nan
+    return out, counts
 
 
 def resample_to_grid(
