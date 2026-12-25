@@ -12,12 +12,16 @@ sensor recovered, because empty bins of a counter sum to zero.
 Refusing every carry across midnight would be wrong too: some healthy
 counters report their reset only with the day's first use, hours after
 midnight. ``preprocessing.find_stuck_daily_counter`` therefore first judges,
-from the counter's own history, whether it normally changes soon after
-midnight. Only then is a midnight it did not change after (by its usual
-latency plus one interval) treated as the start of an outage: those bins are
-masked as unmeasured, a WARNING names an outage that is still going on, and
-the cumulative sensor starts from 0. Counters that are not judged punctual,
-and punctual ones with no missed midnight, are bit-identical to before.
+from the counter's own history, whether it changes throughout the day (the
+median share of local clock hours holding a change, v2.61.0 review) and
+normally soon after midnight. Only then is a midnight it did not change after
+(by its usual latency plus one interval) treated as an outage: the bins after
+the one holding its last change, up to and including the bin of the reading
+that ended it, are masked as unmeasured, a WARNING names an outage that is
+still going on, and the cumulative sensor starts from 0 while the live state
+still holds the stuck reading. Counters that are not judged, and judged ones
+with no missed midnight, are bit-identical to before. The review's own cases
+are pinned in ``test_stuck_daily_counter_review.py``.
 """
 
 from __future__ import annotations
@@ -100,24 +104,30 @@ def _lazy(days, end_date, tz=LONDON):
 
 class TestDetector:
     def test_two_day_stall_is_one_span_to_the_recovery(self):
+        """v2.61.0 review: the span starts at the counter's last change
+        (13 Oct 22:57 UTC), no longer at the first missed midnight."""
         # Last readings 13 Oct ~23:57 local; nothing until 16 Oct 00:02.
         start, now = pd.Timestamp("2026-10-01 00:00"), pd.Timestamp("2026-10-16 12:00")
         ds, vals = _punctual(start, now, drop=("2026-10-13 23:00", "2026-10-15 23:00"))
         r = find_stuck_daily_counter(ds, vals, LONDON, INTERVAL, now)
         assert r.latency == pd.Timedelta(minutes=2)
+        assert r.active_hours_share == 1.0
         # 14 and 15 Oct local midnights (23:00 UTC the day before) missed;
         # the recovery reading is 00:02 on the 16th local.
-        assert r.spans == [(pd.Timestamp("2026-10-13 23:00"),
+        assert r.spans == [(pd.Timestamp("2026-10-13 22:57"),
                             pd.Timestamp("2026-10-15 23:02"))]
         assert r.open_since is None
 
     def test_stuck_now_is_an_open_span(self):
+        """v2.61.0 review: ``open_since`` is when the counter last changed
+        (22:47 UTC); the midnight it missed is ``open_midnight``."""
         start, now = pd.Timestamp("2026-10-01 00:00"), pd.Timestamp("2026-10-16 12:00")
         ds, vals = _punctual(start, pd.Timestamp("2026-10-15 22:50"))
         held = float(vals[-1])
         r = find_stuck_daily_counter(ds, vals, LONDON, INTERVAL, now, live_value=held)
-        assert r.spans == [(pd.Timestamp("2026-10-15 23:00"), None)]
-        assert r.open_since == pd.Timestamp("2026-10-15 23:00")
+        assert r.spans == [(pd.Timestamp("2026-10-15 22:47"), None)]
+        assert r.open_since == pd.Timestamp("2026-10-15 22:47")
+        assert r.open_midnight == pd.Timestamp("2026-10-15 23:00")
         assert r.held_value == pytest.approx(held)
 
     def test_open_span_before_the_deadline_is_not_reported(self):
@@ -150,6 +160,7 @@ class TestDetector:
                                      live_value=float(vals[-1]))
         assert r.latency is None and r.spans == []
         assert r.judged >= 10 and r.on_time == 0
+        assert r.active_hours_share < preprocessing.DAILY_RESET_ACTIVE_HOURS_SHARE
 
     def test_too_few_midnights_judges_nothing(self):
         ds, vals = _punctual("2026-10-13 12:00", "2026-10-15 22:50")
@@ -159,14 +170,20 @@ class TestDetector:
         assert r.judged == 2 and r.latency is None and r.spans == []
 
     def test_a_long_outage_does_not_make_the_counter_look_lazy(self):
-        # Seven days of history, a three-day outage: 3 of 6 midnights late,
-        # but they end at one change, so 3 on time of 4 judged.
+        """v2.61.0 review: nor inactive. The three outage days hold no
+        change and are left out of the activity share (counted in, its
+        median over the six complete days would be 0.5); the span starts at
+        the last change, 22:57 UTC."""
+        # Seven days of history, a three-day outage: 3 of 7 midnights late,
+        # but they end at one change, so 4 on time of 5 judged.
         ds, vals = _punctual("2026-10-08", "2026-10-15 12:00",
                              drop=("2026-10-10 23:00", "2026-10-13 23:00"))
         r = find_stuck_daily_counter(ds, vals, LONDON, INTERVAL,
                                      pd.Timestamp("2026-10-15 12:00"))
         assert r.latency is not None
-        assert r.spans == [(pd.Timestamp("2026-10-10 23:00"),
+        assert (r.judged, r.on_time) == (5, 4)
+        assert r.active_days == 3 and r.active_hours_share == 1.0
+        assert r.spans == [(pd.Timestamp("2026-10-10 22:57"),
                             pd.Timestamp("2026-10-13 23:02"))]
 
     @pytest.mark.parametrize("dates", [("2026-03-20", "2026-04-05"),
@@ -178,18 +195,22 @@ class TestDetector:
         assert r.spans == []
 
     def test_half_hour_zone_on_an_hourly_grid(self):
+        """v2.61.0 review: the span starts at the last change (16:57 UTC,
+        22:27 local), so the 18:00 bin straddling the 18:30 UTC midnight is
+        masked now; only the 16:00 bin holding the last change is kept."""
         kolkata = ZoneInfo("Asia/Kolkata")
         ds, vals = _punctual("2026-10-01", "2026-10-15 17:00", tz=kolkata)
         now = pd.Timestamp("2026-10-16 06:00")
         r = find_stuck_daily_counter(ds, vals, kolkata, 60, now,
                                      live_value=float(vals[-1]))
-        # Local midnight is 18:30 UTC.
-        assert r.spans == [(pd.Timestamp("2026-10-15 18:30"), None)]
+        # Local midnight is 18:30 UTC; local clock hours start at :30 UTC.
+        assert r.active_hours_share == 1.0
+        assert r.open_midnight == pd.Timestamp("2026-10-15 18:30")
+        assert r.spans == [(pd.Timestamp("2026-10-15 16:57"), None)]
         grid = pd.Series(1.0, index=pd.date_range("2026-10-15 12:00", now, freq="60min"))
         masked, counts = mask_stuck_spans(grid, r.spans, "60min")
-        # The 18:00 bin straddles midnight and keeps its value.
-        assert masked[:"2026-10-15 18:00"].notna().all()
-        assert masked["2026-10-15 19:00":].isna().all()
+        assert masked[:"2026-10-15 16:00"].notna().all()
+        assert masked["2026-10-15 17:00":].isna().all()
         assert counts == [int(masked.isna().sum())]
 
     def test_duplicate_timestamps(self):
@@ -199,7 +220,10 @@ class TestDetector:
         r = find_stuck_daily_counter(ds2, vals2, LONDON, INTERVAL,
                                      pd.Timestamp("2026-10-16 12:00"),
                                      live_value=float(vals[-1]))
-        assert r.open_since == pd.Timestamp("2026-10-15 23:00")
+        # Same-value duplicates are not changes: the run still starts at
+        # the last real change.
+        assert r.open_since == pd.Timestamp("2026-10-15 22:47")
+        assert r.open_midnight == pd.Timestamp("2026-10-15 23:00")
 
     @pytest.mark.parametrize("n", [0, 1])
     def test_empty_and_single_reading(self, n):
@@ -223,6 +247,7 @@ class TestDetector:
         assert preprocessing.DAILY_RESET_ON_TIME_MINUTES == 60
         assert preprocessing.DAILY_RESET_MIN_MIDNIGHTS == 3
         assert preprocessing.DAILY_RESET_ON_TIME_SHARE == 0.8
+        assert preprocessing.DAILY_RESET_ACTIVE_HOURS_SHARE == 0.9
 
 
 # ---------------------------------------------------------------------
@@ -317,9 +342,13 @@ class TestFetchPath:
         assert new["y"][MIDNIGHT:].isna().all()
         pd.testing.assert_series_equal(new["y"][:MIDNIGHT - pd.Timedelta(minutes=1)],
                                        old["y"][:MIDNIGHT - pd.Timedelta(minutes=1)])
-        assert any("has not reset or changed since local midnight" in r.getMessage()
+        assert any("has probably stopped reporting" in r.getMessage()
                    for r in caplog.records)
-        assert app._stuck_daily_counter["house_load"]["since"] == MIDNIGHT
+        # v2.61.0 review: "since" is the counter's last change (22:47 UTC,
+        # whose 22:30 bin is kept), "midnight" the one it missed.
+        flag = app._stuck_daily_counter["house_load"]
+        assert flag["since"] == pd.Timestamp("2026-07-14 22:47")
+        assert flag["midnight"] == MIDNIGHT
 
     def test_lazy_counter_keeps_its_zero_use_night(self, tmp_path, caplog):
         ds, vals = _lazy(15, "2026-07-14")
@@ -333,6 +362,11 @@ class TestFetchPath:
         assert "house_load" not in app._stuck_daily_counter
 
     def test_historical_outage_is_masked_and_other_days_unchanged(self, tmp_path, monkeypatch):
+        """v2.61.0 review: the span now runs from the bin after the one
+        holding the last change (20:57 UTC, so 21:00) through the bin
+        holding the recovery reading (05:02 UTC, so 05:00), 17 bins; before,
+        the two hours before midnight stayed zero use and the recovery bin
+        stayed a measured label holding hours of use."""
         # Recorder outage 10 Jul 22:00 BST → 11 Jul 06:00 BST; the device
         # reset at midnight and the recovery reading carries its use since.
         out_start, out_end = pd.Timestamp("2026-07-10 21:00"), pd.Timestamp("2026-07-11 05:00")
@@ -341,16 +375,11 @@ class TestFetchPath:
         _, old = _fetch(tmp_path / "a.db", _exp(), rows, patched=True, monkeypatch=monkeypatch)
         _, new = _fetch(tmp_path / "b.db", _exp(), rows)
 
-        m = pd.Timestamp("2026-07-10 23:00")
-        recovery_bin = pd.Timestamp("2026-07-11 05:00")
-        span = (new.index >= m) & (new.index < recovery_bin)
-        assert new["y"][span].isna().all() and span.sum() == 12
-        # The recovery reading is measured. It is one bin holding hours of
-        # use, so the outlier clip caps it; the cap is set by the measured
-        # bins, which differ by the masked ones, so its value may differ.
-        assert new["y"][recovery_bin] > 0
-        rest = ~span & (new.index != recovery_bin)
-        pd.testing.assert_series_equal(new["y"][rest], old["y"][rest])
+        span = ((new.index >= pd.Timestamp("2026-07-10 21:00"))
+                & (new.index <= pd.Timestamp("2026-07-11 05:00")))
+        assert new["y"][span].isna().all() and span.sum() == 17
+        assert old["y"][span].notna().all(), "premise: measured before"
+        pd.testing.assert_series_equal(new["y"][~span], old["y"][~span])
 
     def test_gap_free_counter_is_bit_identical(self, tmp_path, monkeypatch):
         ds, vals = _punctual(_start(), NOW.replace(tzinfo=None))
@@ -400,6 +429,10 @@ class TestSeed:
         return app.ha_interface.captured["sensor.mlfl_house_load_cumulative"][1]
 
     def test_stuck_counter_seeds_from_zero(self, tmp_path, caplog):
+        """v2.61.0 review: the seed now reads the live state even with the
+        flag set (it did not before), and seeds 0 because it still holds
+        the stuck reading; a flag left by a failed fetch must not seed 0
+        after the counter has moved (``test_stuck_daily_counter_review``)."""
         exp = _exp()
         app = _make_app(tmp_path / "a.db", exp, _StubHA({}, states={LOAD: "17.2"}))
         app._cached_models = {exp.name: {"model_version": "v1"}}
@@ -407,7 +440,7 @@ class TestSeed:
         with caplog.at_level(logging.WARNING, logger="ml_forecast_lab.main"):
             attrs = self._publish(app, exp)
         assert attrs["seeded_with"] == 0.0
-        assert LOAD not in app.ha_interface.state_reads
+        assert LOAD in app.ha_interface.state_reads
         assert any("has not reset since midnight" in r.getMessage()
                    for r in caplog.records)
 

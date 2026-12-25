@@ -3073,7 +3073,12 @@ class MLForecastLabApp:
         """Report the stretches a stuck daily counter was masked over.
 
         v2.61.0: a WARNING while the counter is stuck now (its open span),
-        one INFO line for the stretches in the recorded history.
+        one INFO line for the stretches in the recorded history. A span
+        starts when the counter last changed, which can be hours before the
+        midnight it missed, so both are named. A latency under a minute
+        reads "within a minute", not "within 0 min"; an open span with no
+        interval masked (HA has no current reading, so nothing was carried
+        past the last one) says so instead of "0 interval(s)".
         """
         tz = self._local_tz()
 
@@ -3083,28 +3088,41 @@ class MLForecastLabApp:
                 .strftime("%d %b %H:%M")
             )
 
-        mins = int(stuck.latency.total_seconds() // 60)
+        secs = stuck.latency.total_seconds()
+        within = (
+            "a minute" if secs < 60 else f"{int(np.ceil(secs / 60))} min"
+        )
         closed = []
         for (start, end), n in zip(stuck.spans, masked):
             if end is None:
+                midnight = stuck.open_midnight or start
+                tail = (
+                    f"the {n} interval(s) since then are treated as "
+                    f"unmeasured, not as zero use."
+                    if n else
+                    "with no current reading from Home Assistant, no "
+                    "intervals since then are used."
+                )
                 logger.warning(
                     f"  ⚠ {exp_cfg.target_entity}: the daily total has not "
-                    f"reset or changed since local midnight ({_local(start)}) "
-                    f"and still reads {stuck.held_value:g}. It normally "
-                    f"updates within {mins} min of midnight, so it has "
-                    f"probably stopped reporting: {n} interval(s) since then "
-                    f"are treated as unmeasured, not as zero use."
+                    f"changed since {_local(start)} and still read "
+                    f"{stuck.held_value:g} after local midnight "
+                    f"({_local(midnight)}), although it normally changes "
+                    f"within {within} of midnight, so it has probably "
+                    f"stopped reporting: {tail}"
                 )
             else:
                 closed.append((start, end, n))
         if closed:
             detail = "; ".join(
-                f"{_local(a)}→{_local(b)} ({n} rows)" for a, b, n in closed[:3]
+                f"{_local(a)}→{_local(b)} ({n} intervals)"
+                for a, b, n in closed[:3]
             )
             logger.info(
-                f"  {exp_cfg.target_entity}: {len(closed)} missed daily "
-                f"reset(s) in the history treated as unmeasured, not as zero "
-                f"use: {detail}"
+                f"  {exp_cfg.target_entity}: {len(closed)} stretch(es) in "
+                f"the history when the daily total stopped reporting across "
+                f"midnight are treated as unmeasured, not as zero use: "
+                f"{detail}"
             )
 
     def _log_load_subtract_audit(self, exp_cfg, audit: dict) -> None:
@@ -3908,8 +3926,8 @@ class MLForecastLabApp:
         # live state each cycle so a real source resumption immediately
         # supersedes them. v2.61.0: carried past local midnight, a
         # reset_daily counter's nonzero reading is yesterday's total; when
-        # the counter normally changes soon after midnight, the intervals
-        # from that midnight are masked as unmeasured further down.
+        # the counter changes throughout the day and soon after midnight,
+        # the intervals from its last change are masked further down.
         # v2.61.0: the recorder's own rows, before any carry-forward
         # synthetics, for the stuck-daily-counter check below.
         recorder_rows = df
@@ -3971,12 +3989,15 @@ class MLForecastLabApp:
                     )
 
         # --- Stuck daily counter (v2.61.0) --------------------------------
-        # A reset_daily counter that normally changes soon after local
-        # midnight, and has held a nonzero reading past one, has stopped
-        # reporting: the carried (or recorded-gap) intervals after that
-        # midnight are not zero use. They are masked as unmeasured after
-        # resampling. Counters that report their reset only with the day's
-        # first use are not judged punctual and are left as they were.
+        # A reset_daily counter that changes throughout the day and normally
+        # soon after local midnight, and has held a nonzero reading past
+        # one, has stopped reporting: the carried (or recorded-gap)
+        # intervals from its last change are not zero use. They are masked
+        # as unmeasured after resampling, the recovery reading's bin with
+        # them. Counters that change only with use are not judged and are
+        # left as they were. The flag is replaced only by a fetch that gets
+        # this far; a failed one leaves it, and the seed re-checks it
+        # against the live state.
         self._stuck_daily_counter.pop(exp_cfg.name, None)
         stuck = None
         if exp_cfg.source_is_cumulative and exp_cfg.reset_daily:
@@ -4022,6 +4043,7 @@ class MLForecastLabApp:
                 self._stuck_daily_counter[exp_cfg.name] = {
                     "since": stuck.open_since,
                     "value": stuck.held_value,
+                    "midnight": stuck.open_midnight,
                 }
             self._log_stuck_daily_counter(exp_cfg, stuck, masked)
 
@@ -8816,23 +8838,34 @@ class MLForecastLabApp:
                         f"recorded for today; the cumulative forecast "
                         f"starts from 0."
                     )
-            elif self._stuck_daily_counter.get(exp_cfg.name):
-                # v2.61.0: the target's reading is yesterday's total, held
-                # by a counter that has stopped reporting.
-                logger.warning(
-                    f"  {exp_cfg.name}: {exp_cfg.target_entity} has not "
-                    f"reset since midnight; the cumulative forecast starts "
-                    f"from 0, not from its stale reading."
-                )
             elif exp_cfg.target_entity:
+                live_seed: Optional[float] = None
                 try:
                     raw = await self.ha_interface.get_state(
                         exp_cfg.target_entity, default=None,
                     )
                     if raw not in (None, "", "unknown", "unavailable"):
-                        today_seed = float(raw)
+                        live_seed = float(raw)
                 except Exception:
-                    today_seed = 0.0
+                    live_seed = None
+                # v2.61.0: while the counter is stuck, its reading is
+                # yesterday's total. The flag can be older than this tick
+                # (a failed fetch leaves it), so it only applies while the
+                # live state still holds the stuck reading.
+                stuck_now = self._stuck_daily_counter.get(exp_cfg.name)
+                if (stuck_now and live_seed is not None
+                        and stuck_now.get("value") is not None):
+                    from ml_forecast_lab.preprocessing import _same_reading
+                    if _same_reading(live_seed, float(stuck_now["value"])):
+                        live_seed = None
+                        logger.warning(
+                            f"  {exp_cfg.name}: {exp_cfg.target_entity} has "
+                            f"not reset since midnight; the cumulative "
+                            f"forecast starts from 0, not from its stale "
+                            f"reading."
+                        )
+                if live_seed is not None:
+                    today_seed = live_seed
 
             # v2.60.0: the reading covers the day up to issued_at, and the
             # slots need not start there. Each slot counts for the part of
