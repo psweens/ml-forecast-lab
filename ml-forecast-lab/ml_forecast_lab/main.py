@@ -2935,10 +2935,13 @@ class MLForecastLabApp:
         (``zero``). The cache is the covariate one
         (``CovariateResolver.fetch_entity_history``); sharing the target's
         namespace means a sensor that is another experiment's target reads
-        that experiment's history. When HA fails and only cached rows are
-        served, the sensor's ``entity_id`` is added to ``incomplete`` (when
+        that experiment's history. When only cached rows are served — HA
+        failed, or returned nothing while the sensor's live state says it is
+        gone — the sensor's ``entity_id`` is added to ``incomplete`` (when
         given), so the caller keeps the net-actuals table and today's seed as
-        the last complete fetch left them.
+        the last complete fetch left them; with ``on_missing: error`` the
+        sensor is skipped instead, since the rows after the cache would
+        raise.
 
         Normalisation mirrors the target-load path in ``_fetch_and_preprocess``
         (tz-naive UTC), but runs the cumulative→interval step based on each
@@ -2965,9 +2968,9 @@ class MLForecastLabApp:
         for sub_cfg in exp_cfg.load_subtract:
             entity_id = sub_cfg.entity_id
             try:
-                complete = True
+                shortfall = None
                 if self.history_db is not None and resolver is not None:
-                    sub_df, complete = await resolver.fetch_entity_history(
+                    sub_df, shortfall = await resolver.fetch_entity_history(
                         entity_id, start, now,
                         table=self.history_db.safe_table_name(entity_id),
                         freq=freq, label="load_subtract",
@@ -2977,6 +2980,17 @@ class MLForecastLabApp:
                         entity_id, start, now,
                     )
                     sub_df = normalise_history(raw_records)
+                complete = shortfall is None
+                if not complete and sub_cfg.on_missing == "error":
+                    # v2.61.0: the cached rows stop before `now`, and
+                    # `on_missing: error` would raise on the rows after them
+                    # and abort the run. Skip the sensor, as a failed fetch
+                    # with nothing cached is skipped.
+                    logger.warning(
+                        f"    ✗ load_subtract[{entity_id}] fetch failed: "
+                        f"{shortfall}"
+                    )
+                    continue
                 if not complete and incomplete is not None:
                     incomplete.add(entity_id)
                 if sub_df.empty:
@@ -3191,8 +3205,13 @@ class MLForecastLabApp:
         Only bins this fetch measured in full are written, so a rewrite
         never replaces a good row with a worse one: nothing when a
         subtracted sensor's fetch failed (``audit`` lists fewer sensors than
-        are configured); nothing before every subtracted sensor's history
-        starts — days older than HA's recorder keeps, where the cached
+        are configured) or, v2.61.0, served only its cached rows
+        (``incomplete``: HA failed, or returned nothing for a sensor that
+        looks gone), whose rows stop where the cache does; nothing before
+        every subtracted sensor's history starts — target history older
+        than a subtracted sensor's cache holds (v2.61.0: they are cached
+        like the target, so these are days from before the sensor was first
+        fetched that HA's recorder had already purged), where the cached
         target would be written with nothing taken off; and, for a
         cumulative target, nothing before the first local midnight after
         that, since the first reading has no rise and the deficit carried
@@ -3211,8 +3230,9 @@ class MLForecastLabApp:
 
         # A sensor that failed to fetch was not subtracted: keep the seed and
         # the table as the last complete fetch left them. v2.61.0: so is one
-        # served from its cache after HA failed (``incomplete``), whose rows
-        # stop where the cache does.
+        # served from its cache after HA failed or returned nothing for a
+        # sensor that looks gone (``incomplete``), whose rows stop where the
+        # cache does.
         per_sensor = audit.get("per_sensor", [])
         if len(per_sensor) < len(exp_cfg.load_subtract or []) or incomplete:
             logger.info(
@@ -3789,7 +3809,20 @@ class MLForecastLabApp:
                     )
 
         # --- Fetch delta from HA API ---
-        if len(df) > 0:
+        # v2.61.0: a cache that starts inside the window is backfilled once
+        # per process, with the covariate cache's per-table bookkeeping. The
+        # table is the entity's: other experiments on the sensor and
+        # load_subtract sensors write it too, and a delta fetch only extends
+        # it forwards, so a target read after either cached a shorter window
+        # kept that window and only grew it by a day each day.
+        resolver = getattr(self, "covariate_resolver", None)
+        window_start = pd.Timestamp(start.replace(tzinfo=None))
+        backfill = (
+            len(df) > 0 and resolver is not None and table_name is not None
+            and resolver.window_needs_backfill(table_name, df, window_start, freq)
+        )
+        full_window = len(df) == 0 or backfill
+        if not full_window:
             # Only fetch records newer than our latest cached record
             last_cached = df["ds"].max()
             # Ensure tz-aware for HA API
@@ -3798,10 +3831,19 @@ class MLForecastLabApp:
             fetch_start = last_cached
         else:
             fetch_start = start
+            if backfill:
+                logger.info(
+                    f"  Cache for {exp_cfg.target_entity} starts inside the "
+                    f"requested window — fetching the full window once to "
+                    f"backfill, then resuming delta fetches."
+                )
 
         raw_records = await self.ha_interface.get_history(
             exp_cfg.target_entity, fetch_start, now
         )
+        # Recorded only once HA has answered, as on the covariate path.
+        if full_window and resolver is not None and table_name is not None:
+            resolver.note_window_fetched(table_name, window_start)
         new_df = normalise_history(raw_records)
 
         # Normalise all timestamps to tz-naive UTC for consistency
