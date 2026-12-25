@@ -2328,44 +2328,9 @@ class MLForecastLabApp:
 
             self.web_app.state.appstate.retrain_callback = _retrain_trigger
 
-            # Register stop-training callback
-            async def _stop_training_trigger(experiment_name: str) -> bool:
-                # Set the cooperative cancel flag FIRST: cancelling the
-                # asyncio task only abandons the coroutine — the
-                # executor thread running model.fit keeps the CPU
-                # saturated until it checks this flag (audit F10).
-                ev = self._cancel_events.get(experiment_name)
-                if ev is not None:
-                    ev.set()
-                task = self._running_tasks.get(experiment_name)
-                # Also check pipeline tasks launched from the web UI
-                if not task or task.done():
-                    pt = getattr(self.web_app.state.appstate, '_pipeline_tasks', {})
-                    task = pt.get(experiment_name)
-                if task and not task.done():
-                    task.cancel()
-                    try:
-                        await task
-                    except asyncio.CancelledError:
-                        pass
-                    except Exception:
-                        pass
-                    self.web_app.state.appstate.end_benchmark(experiment_name)
-                    # Emit pipeline_end event so the Training tab SSE stream closes
-                    try:
-                        from ml_forecast_lab.training_events import TrainingEventBus, TrainingEvent
-                        TrainingEventBus.get_instance().publish(TrainingEvent(
-                            event_type="pipeline_end",
-                            experiment_name=experiment_name,
-                            message="Training cancelled by user",
-                        ))
-                    except Exception:
-                        pass
-                    logger.info(f"Cancelled training task for {experiment_name}")
-                    return True
-                return False
-
-            self.web_app.state.appstate.stop_training_callback = _stop_training_trigger
+            # Register stop-training callback (v2.60.0: a method, so it can
+            # be tested without starting the web server).
+            self.web_app.state.appstate.stop_training_callback = self._stop_training
             self.web_app.state.appstate.history_db = self.history_db
 
             # Rollback callback for the "Roll back to previous" button on
@@ -2438,6 +2403,71 @@ class MLForecastLabApp:
 
         except Exception as e:
             logger.error(f"Failed to start web server: {e}", exc_info=True)
+
+    async def _stop_training(self, experiment_name: str) -> bool:
+        """Stop every live training job of one experiment (Stop Training).
+
+        Two jobs can be live for the same experiment at once: a scheduled
+        retrain in ``_running_tasks`` (which, for a lab experiment, is a
+        benchmark) holding ``_training_lock``, and a UI benchmark in
+        ``appstate._pipeline_tasks`` waiting on that lock.
+
+        v2.60.0: only one of them was cancelled, the scheduled one first,
+        so the lock passed to the benchmark the user had just stopped and
+        it ran. Every task is now cancelled before any is awaited, so a
+        task waiting on the lock gets its CancelledError before the lock is
+        released and never starts.
+
+        Returns True when anything was cancelled.
+        """
+        # Set the cooperative cancel flag FIRST: cancelling the asyncio
+        # task only abandons the coroutine — the executor thread running
+        # model.fit keeps the CPU saturated until it checks this flag
+        # (audit F10).
+        ev = self._cancel_events.get(experiment_name)
+        if ev is not None:
+            ev.set()
+        appstate = self.web_app.state.appstate if self.web_app is not None else None
+        candidates = [("scheduled retrain", self._running_tasks.get(experiment_name))]
+        if appstate is not None:
+            candidates.append((
+                "benchmark pipeline",
+                getattr(appstate, "_pipeline_tasks", {}).get(experiment_name),
+            ))
+        live: list = []
+        for label, task in candidates:
+            if task is None or task.done():
+                continue
+            if any(task is t for _, t in live):
+                continue
+            live.append((label, task))
+        if not live:
+            return False
+        for _, task in live:
+            task.cancel()
+        for _, task in live:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+        if appstate is not None:
+            appstate.end_benchmark(experiment_name)
+        # Emit pipeline_end so the Training tab's SSE stream closes.
+        try:
+            TrainingEventBus.get_instance().publish(TrainingEvent(
+                event_type="pipeline_end",
+                experiment_name=experiment_name,
+                message="Training cancelled by user",
+            ))
+        except Exception:
+            pass
+        logger.info(
+            f"Cancelled training for {experiment_name}: "
+            f"{' and '.join(label for label, _ in live)}"
+        )
+        return True
 
     async def update_experiment(self, experiment_name: str, is_lab_mode: bool):
         """

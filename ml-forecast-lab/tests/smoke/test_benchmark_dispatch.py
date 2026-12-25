@@ -264,3 +264,62 @@ def test_stop_removes_a_queued_benchmark(bench):
     assert _wait(lambda: bench.done == ["exp_a", "exp_b"], timeout=5), bench.done
     _wait(lambda: False, timeout=0.3)
     assert "exp_c" not in bench.ran
+
+
+# --- stop on a card that is running and queued (v2.60.0) -------------------
+#
+# An experiment can be queued while idle and then have a scheduled lab
+# benchmark of it start, which sets the running flag while the queue entry
+# waits. Its card shows Stop Training (running wins over queued). The route
+# used to remove the queue entry, report success and return without stopping
+# the running benchmark.
+
+def _recording_stop(bench, calls):
+    async def stop(name):
+        calls.append(name)
+        # What main's _stop_training does once the jobs are cancelled.
+        bench.appstate.end_benchmark(name)
+        return True
+    return stop
+
+
+def test_stop_on_a_running_and_queued_card_stops_and_dequeues(bench):
+    bench.hold = True
+    bench.client.post("/api/benchmarks/run-all")
+    assert _wait(lambda: bench.ran == ["exp_a"])
+    # exp_c waits in the queue; a scheduled benchmark of it sets the flag.
+    bench.appstate.start_benchmark("exp_c")
+    assert bench.appstate.get_queue_position("exp_c") > 0
+    calls: list = []
+    bench.appstate.stop_training_callback = _recording_stop(bench, calls)
+
+    r = bench.client.post("/experiment/exp_c/stop-training").json()
+
+    assert r == {"success": True, "was_queued": True}, r
+    assert calls == ["exp_c"], "the running job was not stopped"
+    assert not _running(bench, "exp_c")
+    assert bench.appstate.get_queue_position("exp_c") == 0
+    bench.release_all()
+    assert _wait(lambda: bench.done == ["exp_a", "exp_b"], timeout=5), bench.done
+    _wait(lambda: False, timeout=0.3)
+    assert "exp_c" not in bench.ran
+
+
+def test_stop_on_a_queued_card_only_dequeues(bench):
+    """Queued (#n) means take it out of the queue: nothing is cancelled."""
+    bench.hold = True
+    bench.client.post("/api/benchmarks/run-all")
+    assert _wait(lambda: bench.ran == ["exp_a"])
+    calls: list = []
+    bench.appstate.stop_training_callback = _recording_stop(bench, calls)
+
+    r = bench.client.post("/experiment/exp_c/stop-training").json()
+
+    assert r == {"success": True, "was_queued": True}, r
+    assert calls == []
+    assert _running(bench, "exp_a")
+
+
+def test_stop_with_nothing_running_or_queued_reports_it(bench):
+    r = bench.client.post("/experiment/exp_a/stop-training").json()
+    assert r == {"success": False, "error": "No running task for this experiment"}, r
