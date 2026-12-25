@@ -200,17 +200,27 @@ class ChronosBoltModel(ForecastModel):
         )
         return {"time_seconds": elapsed, "epochs": 0, "best_val_loss": 0.0}
 
-    def _context_from_window(self, window: np.ndarray) -> np.ndarray:
-        """Build the conditioning context from one (seq_len, n_channels) window."""
+    @property
+    def history_before_window(self) -> int:
+        return int(self.context_length)
+
+    def _context_from_window(self, window: np.ndarray,
+                             before: Optional[np.ndarray] = None) -> np.ndarray:
+        """Build the conditioning context from one (seq_len, n_channels) window.
+
+        ``before``: the target on the grid directly before the window
+        (v2.62.0). Without it the tail stored at fit time is used, which is
+        contiguous with the window only just after a retrain.
+        """
         target = window[:, self.target_channel]
         if (self._past_window_size is not None
                 and self._past_window_size < len(target)):
             target = target[: self._past_window_size]
-        # Stitch the cached training tail in front of short windows so the
-        # model sees enough history to pick up the seasonal pattern.
-        if (self._train_tail is not None
-                and len(target) < self.context_length):
-            target = np.concatenate([self._train_tail, target])
+        # Put the history before a short window in front of it so the
+        # model sees enough to pick up the seasonal pattern.
+        tail = self._train_tail if before is None else before
+        if tail is not None and len(tail) > 0 and len(target) < self.context_length:
+            target = np.concatenate([tail, target])
         # Cap at context_length — Bolt truncates internally anyway, this
         # just keeps the tensors small.
         if len(target) > self.context_length:
@@ -238,11 +248,15 @@ class ChronosBoltModel(ForecastModel):
             )
         return out
 
-    def predict_sequence(self, X: np.ndarray) -> np.ndarray:
+    def predict_sequence(self, X: np.ndarray, history_before=None) -> np.ndarray:
         self._validate_fitted()
         if X.ndim != 3:
             raise ValueError(f"Expected 3-D windowed input, got shape {X.shape}")
-        contexts = [self._context_from_window(X[i]) for i in range(X.shape[0])]
+        contexts = [
+            self._context_from_window(
+                X[i], None if history_before is None else history_before[i])
+            for i in range(X.shape[0])
+        ]
         preds = self._forecast_batch(contexts, self._n_horizons)
         return preds
 

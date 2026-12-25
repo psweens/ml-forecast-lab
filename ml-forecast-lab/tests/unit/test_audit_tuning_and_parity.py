@@ -5,7 +5,7 @@ definition. The ones the app does not meet yet are marked ``xfail`` with
 ``strict=True``: the suite stays green while the behaviour is wrong and
 fails as soon as it is right, so the marker is removed with the fix.
 
-Tuning:
+Tuning (met since v2.62.0):
 
 - the trial applied is the one with the lowest score of the study — the
   published-forecast score, or the ``production_metric`` the user set
@@ -323,12 +323,6 @@ class TestAppliedTrial:
         )
         return _tune(app, monkeypatch, "hourly_level", ["mean", "median"])
 
-    @pytest.mark.xfail(
-        strict=True, raises=AssertionError,
-        reason="tuning applies the trial with the best average rank on one-step "
-               "MAE, RMSE and MASE, not the trial with the lowest "
-               "published-forecast score it searched on",
-    )
     def test_automatic_metric_applies_the_best_published_forecast(
         self, tmp_path, monkeypatch,
     ):
@@ -342,15 +336,7 @@ class TestAppliedTrial:
             f"applied {result.best_params} with search scores {scores}"
         )
 
-    @pytest.mark.parametrize("metric", [
-        "mae",
-        pytest.param("rmse", marks=pytest.mark.xfail(
-            strict=True, raises=AssertionError,
-            reason="tuning applies the trial with the best average rank on "
-                   "one-step MAE, RMSE and MASE even when production_metric "
-                   "is set to rmse",
-        )),
-    ])
+    @pytest.mark.parametrize("metric", ["mae", "rmse"])
     def test_configured_metric_decides(self, tmp_path, monkeypatch, metric):
         """``mae`` is the control: MAE and MASE order trials the same way,
         so their average rank happens to agree with it."""
@@ -380,12 +366,6 @@ def _drifting_rows(days: int = 24) -> list:
 
 
 class TestSequenceBackendSearch:
-    @pytest.mark.xfail(
-        strict=True, raises=AssertionError,
-        reason="tuning trains a sequence backend on past-only windows while the "
-               "benchmark and the production retrain extend them with the "
-               "known future features",
-    )
     def test_trials_see_the_windows_production_trains_on(self, tmp_path, monkeypatch):
         backend = _recording(_FromPastDay)
         exp = _experiment(
@@ -407,11 +387,6 @@ class TestSequenceBackendSearch:
             (production["window"], bool(production.get("extended_window")))
         }, "tuning and production train the backend on different windows"
 
-    @pytest.mark.xfail(
-        strict=True, raises=AssertionError,
-        reason="tuning a sequence backend never obtains the published-forecast "
-               "score and searches on the one-step error instead",
-    )
     def test_search_prefers_the_better_published_forecast(self, tmp_path, monkeypatch):
         exp = _experiment(models_enabled=["from_past_day"])
         app = _make_app(
@@ -429,11 +404,6 @@ class TestSequenceBackendSearch:
 
 
 class TestTuningHoldout:
-    @pytest.mark.xfail(
-        strict=True, raises=AssertionError,
-        reason="tuning compares default and tuned parameters on the last 20 % of "
-               "the rows, which the search had already scored its trials on",
-    )
     def test_holdout_rows_are_new_to_the_search(self, tmp_path, monkeypatch):
         """A setting chosen because it did well on some rows looks better on
         those rows than on any others, so an improvement measured there is

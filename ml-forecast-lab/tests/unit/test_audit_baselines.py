@@ -1,6 +1,6 @@
-"""Baseline, classical and zero-shot backends read the target history they claim to (v2.59.0).
+"""Baseline, classical and zero-shot backends read the target history they claim to (v2.62.0).
 
-Defects pinned (all live in v2.59.0):
+Defects pinned (found in v2.59.0, fixed in v2.62.0):
 - ``seasonal_naive`` and ``daily_profile`` look back one interval less than
   the seasonal period, so every forecast is one interval early, and one more
   for each further period of the horizon.
@@ -213,9 +213,6 @@ class TestLookBackIsOnePeriod:
                 horizon=4, cv_folds=3)
             return _leaderboard_mae(_benchmark(app, exp))
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "the look-back is one interval short of the seasonal period, so the "
-        "forecast repeats yesterday one interval early"))
     @pytest.mark.parametrize("model", ["seasonal_naive", "daily_profile"])
     def test_live_forecast_repeats_yesterday(self, tmp_path, monkeypatch, model):
         app, exp = _make_app(tmp_path, monkeypatch, _hour_of_day,
@@ -234,9 +231,6 @@ class TestLookBackIsOnePeriod:
         error = forecast.to_numpy() - _hour_of_day(forecast.index)
         assert np.abs(error).max() < 0.1
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "the look-back is one interval short of the seasonal period, so the "
-        "benchmark charges the seasonal baselines for a one-interval shift"))
     @pytest.mark.parametrize("model", ["seasonal_naive", "daily_profile"])
     def test_benchmark_error_is_zero(self, leaderboard, model):
         assert leaderboard[model] < 0.1, (
@@ -276,9 +270,6 @@ class TestClassicalBackendsReadMeasuredHistory:
         monkeypatch.setattr(_Persistence, "calls", [])
         return _Persistence
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "the model is fitted on the zero-filled future block of the window "
-        "instead of on history that ends at the last measured value"))
     @pytest.mark.parametrize("model", ["arima", "ets", "theta"])
     def test_live_history_ends_at_the_last_measurement(
         self, tmp_path, monkeypatch, persistence, model,
@@ -293,9 +284,6 @@ class TestClassicalBackendsReadMeasuredHistory:
             history[-24:], _daily_sine(recent), atol=0.01,
             err_msg=f"{model} was not fitted on the most recent 12 h of data")
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "every fold fits the model on zero placeholders, so it is ranked on "
-        "forecasts that start from zero"))
     def test_benchmark_scores_the_model_on_measured_history(
         self, tmp_path, monkeypatch, persistence,
     ):
@@ -309,9 +297,6 @@ class TestClassicalBackendsReadMeasuredHistory:
             f"forecasting the average scores {MEAN_FORECAST_MAE:.1f}")
 
     # AutoTheta takes about 30 s to compile, so the library is not run for it.
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "the published forecast continues a run of zero placeholders instead "
-        "of the measured daily cycle"))
     @pytest.mark.filterwarnings("ignore::UserWarning")
     @pytest.mark.parametrize("model", ["arima", "ets"])
     def test_live_forecast_follows_a_clean_daily_cycle(
@@ -355,9 +340,6 @@ class TestSeasonalNaiveReferenceIsYesterday:
             f"the Seasonal Naive reference repeats values {mae:.1f} h old on "
             f"average, not 24 h")
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "the seasonal period is 48 steps whatever interval_minutes is, so the "
-        "reference looks back 12 h at 15 minutes and 48 h at 60 minutes"))
     @pytest.mark.parametrize("interval, days", [(15, 7), (60, 21)])
     def test_reference_at_other_intervals(self, tmp_path, monkeypatch, interval, days):
         self._assert_one_day(self._reference_mae(
@@ -368,9 +350,6 @@ class TestSeasonalNaiveReferenceIsYesterday:
         self._assert_one_day(self._reference_mae(
             tmp_path, monkeypatch, interval=30, days=14, horizon=4, cv_folds=2))
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "with a period longer than the input window every row of a fold gets "
-        "the same value from the tail stored at fit time"))
     def test_reference_with_the_period_set_to_a_day_at_15_minutes(
         self, tmp_path, monkeypatch,
     ):
@@ -378,15 +357,9 @@ class TestSeasonalNaiveReferenceIsYesterday:
             tmp_path, monkeypatch, interval=15, days=7, horizon=4, cv_folds=2,
             model_params={"seasonal_naive": {"seasonal_period": 96}}))
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "the first fold of a default 14-day experiment has a window shorter "
-        "than a day, so its reference is one stored value for every row"))
     def test_reference_on_a_default_experiment(self, tmp_path, monkeypatch):
         self._assert_one_day(self._reference_mae(tmp_path, monkeypatch))
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "the seasonal period is 48 steps whatever interval_minutes is, so the "
-        "live forecast at 15 minutes repeats the opposite time of day"))
     @pytest.mark.parametrize("model", ["seasonal_naive", "daily_profile"])
     def test_live_forecast_at_15_minutes(self, tmp_path, monkeypatch, model):
         app, exp = _make_app(tmp_path, monkeypatch, _daily_sine, models=[model],
@@ -457,9 +430,6 @@ class TestStoredTailIsContiguousWithTheWindow:
         return _hour_jumps(contexts[-1], 0.5)
 
     @needs_foundation
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "the tail stored at the last retrain is joined to a live window that "
-        "has moved on, leaving a hole in the context"))
     @pytest.mark.parametrize("model", ["chronos_bolt", "ttm"])
     def test_live_context_hours_after_a_retrain(
         self, tmp_path, monkeypatch, contexts, model,
@@ -479,9 +449,6 @@ class TestStoredTailIsContiguousWithTheWindow:
         assert len(jumps) == 0
 
     @needs_foundation
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "each fold joins the tail of its training rows to every test window, "
-        "so the context has a hole that grows through the fold"))
     def test_benchmark_contexts(self, tmp_path, monkeypatch, contexts):
         app, exp = _make_app(tmp_path, monkeypatch, _elapsed_hours,
                              models=["chronos_bolt", "ttm"], horizon=4, cv_folds=2)
@@ -495,9 +462,6 @@ class TestStoredTailIsContiguousWithTheWindow:
         assert broken == 0, (
             f"{broken} of {len(scored)} contexts are not a contiguous run")
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "with a period longer than the input window the forecast is read from "
-        "the tail stored at the last retrain, at the wrong time of day"))
     @pytest.mark.parametrize("model", ["seasonal_naive", "daily_profile"])
     def test_live_look_back_beyond_the_window(self, tmp_path, monkeypatch, model):
         app, exp = _make_app(

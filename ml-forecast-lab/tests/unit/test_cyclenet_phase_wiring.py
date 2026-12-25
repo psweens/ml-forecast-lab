@@ -124,13 +124,28 @@ class TestSourceContracts:
         assert "pc_fold.get('window_step_index')" in src, (
             "precomputed-fold path drops window_step_index"
         )
+        # v2.62.0: the runner fills the tuning study's window store itself,
+        # so the index has to be stored with the windows it builds.
+        assert "'window_step_index': _steps," in src, (
+            "the fold windows kept for later trials lost window_step_index"
+        )
 
     def test_main_wires_every_window_path(self):
         src = self._src("ml_forecast_lab/main.py")
         # Fit-side: benchmark-holdout, retrain-legacy, retrain-and-cache,
-        # tuning precompute, tuning holdout, covariate analysis.
-        assert src.count("window_step_index") >= 8, (
+        # covariate analysis. v2.62.0: tuning builds no windows of its own
+        # any more — its trials take the runner's (pinned above) and its
+        # default-versus-tuned comparison fits with the keyword arguments
+        # of the retrain-and-cache builder, pinned below.
+        assert src.count("window_step_index") >= 4, (
             "main.py window paths lost their window_step_index wiring"
+        )
+        assert 'precomputed_sequences=search_["windows"]' in src, (
+            "tuning trials no longer share the runner's fold windows"
+        )
+        assert "**_ho_seq['fit_kwargs']" in src, (
+            "the tuning comparison no longer fits with the retrain's "
+            "window keyword arguments"
         )
         # Predict-side: holdout chart, post-retrain forecast, cached tick,
         # tuning holdout, covariate analysis.

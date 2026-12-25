@@ -522,6 +522,98 @@ def rebuild_fold_features(
     return df_out
 
 
+def fold_features_with_history(
+    grid_target: pd.Series,
+    interval_minutes: int,
+    rolling_windows: List[int],
+    steps_per_day: int,
+) -> pd.DataFrame:
+    """
+    The columns :func:`rebuild_fold_features` recomputes, over the whole grid.
+
+    v2.62.0: a fold's rolling statistics and periodic lags used to be
+    rebuilt from the fold's own rows, so every value that reached back
+    before the fold was undefined and reached the model as 0.0 — for the
+    first two days of each fold at the default windows. Those readings had
+    been measured: a forecast issued inside a test fold is computed from
+    them, and the production retrain fits on them. A fold, test or
+    training, now selects its rows from this frame instead.
+
+    ``grid_target`` is the target on the complete grid, NaN where it was
+    not measured. Gaps are causally imputed for *feature* construction
+    only, as :func:`rebuild_fold_features` does inside a fold, so a row
+    here is a function of strictly earlier readings and the frame can be
+    built once and sliced by any fold: slicing it is the same as building
+    it up to that fold's end. A leading gap takes the first measured
+    value, which only rows after that reading can see. Labels are not
+    read from here.
+
+    Returns a frame indexed like ``grid_target`` with the rebuilt columns
+    only.
+    """
+    from ml_forecast_lab.preprocessing import causal_impute
+
+    filled, _ = causal_impute(grid_target.astype(float))
+    out = rebuild_fold_features(
+        pd.DataFrame({'target': filled}), 'target', interval_minutes,
+        rolling_windows, steps_per_day,
+    )
+    return out.drop(columns='target')
+
+
+def hold_covariates_at_last_reading(
+    frame: pd.DataFrame,
+    held: Dict[str, Optional[str]],
+    rows=None,
+) -> pd.DataFrame:
+    """
+    Rows of ``frame`` as a forecast issued just before each of them sees
+    the covariates in ``held``.
+
+    v2.62.0: a covariate with no forecast of its own is not known for the
+    interval being predicted. The published forecast carries its last
+    reading — the frame row before the first forecast step — into every
+    step, rebuilds its hour interactions from that value and the step's
+    own hour, and carries its missingness flag the same way. A one-step
+    score that reads the covariate's own row instead gives a tabular
+    backend the reading from the interval it is predicting.
+
+    Parameters
+    ----------
+    frame : pd.DataFrame
+        A model-ready frame (missingness resolved), in time order.
+    held : dict
+        ``{covariate column: its indicator column, or None}``. Columns not
+        in ``frame`` are ignored.
+    rows : array-like of int, optional
+        Positions to return. Defaults to every row.
+
+    Returns
+    -------
+    pd.DataFrame
+        A copy of the selected rows. Every other column, the target
+        included, is unchanged. Row 0 has no earlier row and keeps its
+        own reading.
+    """
+    pos = np.arange(len(frame)) if rows is None else np.asarray(rows, dtype=int)
+    out = frame.iloc[pos].copy()
+    held = {c: flag for c, flag in (held or {}).items() if c in frame.columns}
+    if not held or len(out) == 0:
+        return out
+    prev = np.maximum(pos - 1, 0)
+    for c, flag in held.items():
+        out[c] = frame[c].to_numpy()[prev]
+        if flag is not None and flag in frame.columns:
+            out[flag] = frame[flag].to_numpy()[prev]
+    # After every base value is in place, as the forecast row builder does.
+    for c in held:
+        for factor in ('hour_sin', 'hour_cos'):
+            name = f'{c}_x_{factor}'
+            if name in out.columns and factor in out.columns:
+                out[name] = out[c] * out[factor]
+    return out
+
+
 def compute_known_future_features(
     future_index: pd.DatetimeIndex,
     add_temporal: bool = True,
@@ -1227,6 +1319,7 @@ def recursive_tree_forecast(
     lag_windows: Optional[List[int]] = None,
     country: Optional[str] = None,
     exogenous: Optional[pd.DataFrame] = None,
+    held: Optional[Dict[str, float]] = None,
 ) -> pd.Series:
     """
     Multi-step forecast from a one-step tabular model, feeding each
@@ -1257,6 +1350,13 @@ def recursive_tree_forecast(
         Steps to forecast.
     exogenous : pd.DataFrame, optional
         Known-future columns indexed by the forecast timestamps.
+    held : dict, optional
+        ``{column: value}`` for columns with no forecast: a covariate's
+        last reading before the origin, and its missingness flag there.
+        Each keeps that value at every step and takes precedence over
+        ``exogenous``. A held column's ``_x_hour_sin`` / ``_x_hour_cos``
+        interactions are rebuilt from the held value and the step's own
+        hour, as the published forecast does (v2.62.0).
 
     Returns
     -------
@@ -1277,6 +1377,11 @@ def recursive_tree_forecast(
     )
     need_holiday = 'is_holiday' in feature_cols
     gated = exogenous is not None and 'clear_sky_ghi' in exogenous.columns
+    if held:
+        held = {c: float(v) for c, v in held.items()}
+        _fitted = set(feature_cols)
+        # A source column is one build_features gave an interaction pair.
+        held_sources = [c for c in held if f'{c}_x_hour_sin' in _fitted]
     preds = np.empty(periods, dtype=float)
     for i, ts in enumerate(future_index):
         row = calendar_row(ts, interval_minutes)
@@ -1299,6 +1404,12 @@ def recursive_tree_forecast(
         if exogenous is not None and ts in exogenous.index:
             for c in exogenous.columns:
                 row[c] = float(exogenous.at[ts, c])
+        if held:
+            for c, v in held.items():
+                row[c] = v
+            for c in held_sources:
+                row[f'{c}_x_hour_sin'] = held[c] * row['hour_sin']
+                row[f'{c}_x_hour_cos'] = held[c] * row['hour_cos']
         x = np.array(
             [[row.get(c, 0.0) for c in feature_cols]], dtype=np.float32,
         )

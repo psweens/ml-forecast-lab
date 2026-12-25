@@ -15,11 +15,12 @@ benchmarked on the same CV folds as every other model. (See
 not claim — the full Demšar (2006) Friedman / Nemenyi procedure does
 not apply to folds of one series.)
 
-The implementation has no learnable parameters: ``fit`` only stores the
-recent training tail to fall back on at inference time when the input
-window is shorter than ``seasonal_period``. ``predict`` and
-``predict_sequence`` simply look up the value from ``seasonal_period``
-steps ago for each horizon.
+The implementation has no learnable parameters. ``predict`` and
+``predict_sequence`` look up the value from ``seasonal_period`` steps ago
+for each horizon. When the input window is shorter than the period the
+value lies before the window: ``predict_sequence`` takes it from
+``history_before`` (the grid values directly before each window, v2.62.0),
+and only without that from the training tail ``fit`` stored.
 """
 
 import logging
@@ -90,6 +91,12 @@ class SeasonalNaiveModel(ForecastModel):
     def model_family(self) -> str:
         return 'baseline'
 
+    @property
+    def history_before_window(self) -> int:
+        # One period for the look-back, one more so a window shorter than
+        # the period is still covered.
+        return 2 * int(self.seasonal_period)
+
     def _reshape_to_sequences(self, X: np.ndarray) -> np.ndarray:
         n_samples, n_features = X.shape
         seq_len = self.sequence_length or n_features
@@ -141,11 +148,15 @@ class SeasonalNaiveModel(ForecastModel):
         )
         return {"time_seconds": 0.0, "epochs": 0, "best_val_loss": 0.0}
 
-    def _per_window_predict(self, window: np.ndarray, n_horizons: int) -> np.ndarray:
+    def _per_window_predict(self, window: np.ndarray, n_horizons: int,
+                            before: Optional[np.ndarray] = None) -> np.ndarray:
         """Return n_horizons predictions for a single window.
 
         window: (seq_len, n_channels) — target lives on self.target_channel.
+        before: the target values directly before the window, oldest first;
+        the tail stored at fit time when not given.
         """
+        tail = self._train_tail if before is None else before
         target_series = window[:, self.target_channel]
         # In extended-window mode the window's tail is future-position
         # placeholders, so only the first ``past_window_size`` entries
@@ -159,9 +170,12 @@ class SeasonalNaiveModel(ForecastModel):
         out = np.zeros(n_horizons, dtype=np.float32)
 
         for h in range(n_horizons):
-            # Step in the future is t + h + 1 (1-indexed forecast horizon).
-            # Look back exactly `period` steps from there.
-            offset = h + 1 - period
+            # Output h is the target at window position past_len + h (the
+            # first row after the past block is h = 0), so one period
+            # earlier is position past_len + h - period. v2.62.0: this was
+            # h + 1 - period, one row later, which repeated yesterday one
+            # interval early.
+            offset = h - period
             if offset >= 0:
                 # Already past the window — use a previous prediction.
                 # Out-of-window: fall back to recursion through previous
@@ -172,10 +186,10 @@ class SeasonalNaiveModel(ForecastModel):
                 idx = past_len + offset  # negative offset → look back from end of PAST
                 if 0 <= idx < past_len:
                     out[h] = target_series[idx]
-                elif self._train_tail is not None and len(self._train_tail) >= -idx:
-                    # Borrow from the cached training tail when the window
-                    # alone isn't long enough.
-                    out[h] = self._train_tail[idx]
+                elif tail is not None and len(tail) >= -idx:
+                    # The window alone isn't long enough: the value lies
+                    # in the history before it.
+                    out[h] = tail[idx]
                 else:
                     # Last resort: most recent past observation (non-seasonal
                     # naive). In extended mode use ``past_len - 1`` so we don't
@@ -190,15 +204,22 @@ class SeasonalNaiveModel(ForecastModel):
                         out[h] = 0.0
         return out
 
-    def predict_sequence(self, X: np.ndarray) -> np.ndarray:
-        """Multi-horizon prediction from sliding-window input."""
+    def predict_sequence(self, X: np.ndarray, history_before=None) -> np.ndarray:
+        """Multi-horizon prediction from sliding-window input.
+
+        ``history_before``: per window, the target values on the grid
+        directly before it (see ``predict_sequence_with_context``).
+        """
         self._validate_fitted()
         if X.ndim != 3:
             raise ValueError(f"Expected 3-D windowed input, got shape {X.shape}")
         n_samples = X.shape[0]
         out = np.zeros((n_samples, self._n_horizons), dtype=np.float32)
         for i in range(n_samples):
-            out[i] = self._per_window_predict(X[i], self._n_horizons)
+            out[i] = self._per_window_predict(
+                X[i], self._n_horizons,
+                None if history_before is None else history_before[i],
+            )
         return out
 
     def predict(self, X: np.ndarray) -> np.ndarray:

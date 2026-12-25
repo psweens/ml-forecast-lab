@@ -16,7 +16,8 @@ which contradicted the table the user was choosing from. Pins:
 - ``same`` when the production model tops the table;
 - otherwise the improvement is the top model's CRPS reduction relative to
   the production model's, over shared issue times only, with the paired
-  day-block verdict;
+  verdict (how that verdict is reached since v2.62.0 is pinned in
+  ``test_production_verdict_blocks.py``);
 - the benchmark computes it for display and never changes the best model
   with it.
 """
@@ -85,8 +86,11 @@ class TestComparison:
         assert c["n_days"] == 20
 
     def test_noisy_difference_is_indistinguishable(self):
+        # v2.62.0: twelve days, not three. Three issue days are too few for
+        # any verdict ("insufficient"), which
+        # test_production_verdict_blocks.py pins.
         rng = np.random.default_rng(2)
-        ev, rows = _setup(0.97 + rng.normal(0, 0.4, 12), 1.0 + rng.normal(0, 0.4, 12))
+        ev, rows = _setup(0.97 + rng.normal(0, 0.4, 48), 1.0 + rng.normal(0, 0.4, 48))
         c = H.compare_with_production(ev, rows, "top", "prod")
         assert c["verdict"] == "indistinguishable"
 

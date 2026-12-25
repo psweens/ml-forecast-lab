@@ -251,6 +251,9 @@ from ml_forecast_lab.features import (  # noqa: E402
     is_holiday,
     set_calendar_timezone,
     neural_covariate_columns,
+    default_lag_windows,
+    fold_features_with_history,
+    hold_covariates_at_last_reading,
     rebuild_fold_features,
 )
 
@@ -648,6 +651,97 @@ def _pinned_indicator_map(pinned, feature_cols) -> dict:
         if name in pinned:
             out[name] = c
     return out
+
+
+def _held_covariate_columns(exp_cfg, columns, indicator_cols=()) -> dict:
+    """Covariates of a model-ready frame that the published forecast has
+    no future value for: ``{column: its indicator column, or None}``.
+
+    The tree forecast rows (``_compute_cached_forecast``) give a source
+    column its pvlib value when it is a computed solar column, its fetched
+    forecast when a covariate of that name has role ``future`` / ``both``,
+    and otherwise its reading at the last row before the forecast, for
+    every step. This returns that last group, read off the frame the way
+    the forecast reads it off the fitted schema.
+
+    v2.62.0: benchmark, tuning and covariate analysis scored tabular
+    backends with these columns' own-row readings, which a forecast for
+    that row does not have. Scoring only: training rows keep the same-row
+    reading, as the production model is fitted on it. A forecast that
+    fails to arrive is held too; scoring cannot know that and treats every
+    ``future`` / ``both`` covariate as forecast.
+    """
+    feature_cols = [c for c in columns if c != "target"]
+    computed = _computed_source_columns(exp_cfg)
+    covs = getattr(exp_cfg, "covariates", None) or []
+    forecast = {
+        _cov_column_name(c, all_covs=covs)
+        for c in covs if c.role in ("future", "both")
+    }
+    flag_of = {
+        base: flag for flag, base in
+        _pinned_indicator_map(indicator_cols or [], feature_cols).items()
+    }
+    return {
+        c: flag_of.get(c)
+        for c in _fitted_source_columns(feature_cols)
+        if c not in computed and c not in forecast
+    }
+
+
+def _fold_feature_builder(grid_y, exp_cfg, where: str):
+    """The ``feature_builder`` callback ``BenchmarkRunner`` calls per fold:
+    ``(fold rows, config, purpose) -> float32 matrix``.
+
+    Rolling statistics, periodic lags and ``y_diff_1`` are recomputed on
+    time rather than read positionally (``rebuild_fold_features``), with
+    the shift before the roll so row t reads target[t-w..t-1] only.
+    Windows scale with ``interval_minutes`` as build_features' do.
+
+    v2.62.0: a fold takes those columns from the complete grid
+    (``grid_y``, the target before row selection), so they include the
+    readings from before the fold's first row: the test fold's from the
+    training rows, the training fold's from the warm-up rows the frame
+    was trimmed of. Built from the fold's rows alone they were 0.0
+    wherever they reached back past its first row: inputs a backend is
+    never scored on when it publishes, and never trained on by the
+    production retrain, whose matrix carries the frame's own columns.
+    Every value still depends only on readings before its row. Without
+    ``grid_y`` or timestamps a fold is rebuilt from its own rows.
+    """
+    interval = exp_cfg.interval_minutes
+    rolling_windows = default_lag_windows(interval)
+    steps_per_day = max(1, 1440 // interval)
+    with_history = None
+    if grid_y is not None and isinstance(grid_y.index, pd.DatetimeIndex):
+        with_history = fold_features_with_history(
+            grid_y, interval, rolling_windows, steps_per_day,
+        )
+
+    def feature_builder(df_sub, config, purpose="train"):
+        if (
+            with_history is not None
+            and isinstance(df_sub.index, pd.DatetimeIndex)
+        ):
+            df_out = df_sub.copy()
+            for c in with_history.columns:
+                # Only what the frame already has: build_features decides
+                # which periodic lags exist.
+                if c in df_out.columns:
+                    df_out[c] = with_history[c].reindex(df_out.index)
+        else:
+            df_out = rebuild_fold_features(
+                df_sub.copy(), "target", interval,
+                rolling_windows, steps_per_day,
+            )
+        cols = [c for c in df_out.columns if c != "target"]
+        X = df_out[cols].values.astype(np.float32)
+        # expected=True: a frame that starts on the grid's first rows has
+        # no readings behind them, so this fires by construction on every
+        # fold of every model. Nothing to learn from it here.
+        return _nan_to_num_guarded(X, where, cols, expected=True)
+
+    return feature_builder
 
 
 def _covariate_transform_record(series, transform) -> dict:
@@ -1135,6 +1229,33 @@ def _holdout_display_from_kept_windows(
     return out
 
 
+# v2.62.0: the share of the rows a tuning search may train and score on;
+# the rest, the most recent rows, is held back for the default-versus-tuned
+# comparison. A fixed constant, like the holdout share of the benchmark's
+# prediction chart.
+TUNING_SEARCH_FRACTION = 0.8
+
+_ONE_STEP_METRIC_LABELS = {
+    'mae': 'MAE',
+    'rmse': 'RMSE',
+    'mase': 'MASE',
+    'seasonal_mase': 'Seasonal MASE',
+    'peak_weighted_mae': 'Peak-weighted MAE',
+    'pinball_q90': 'Pinball q90',
+}
+
+
+def _tuning_objective_label(basis: str, metric: str) -> str:
+    """The name shown for the score a tuning study minimised, in the words
+    of the Settings tab's "Production metric" list."""
+    if basis == 'published_forecast':
+        return 'CRPS on the published forecast'
+    name = _ONE_STEP_METRIC_LABELS.get(
+        metric, str(metric).replace('_', ' '),
+    )
+    return f'{name}, one step ahead'
+
+
 def _apply_patience(model, exp_cfg, overrides=None) -> None:
     """v2.40.12: apply the per-experiment ``patience`` Setting to a model.
 
@@ -1153,6 +1274,53 @@ def _apply_patience(model, exp_cfg, overrides=None) -> None:
     if not hasattr(model, 'patience'):
         return
     model.patience = int(p)
+
+
+def _apply_seasonal_period(model, exp_cfg, app_config=None) -> None:
+    """v2.62.0: give a backend with a ``seasonal_period`` one day in steps
+    of the experiment's interval.
+
+    The backends' own default is 48 steps, a day only at 30 minutes: at 15
+    minutes the "same time yesterday" reference looked back 12 hours, at 60
+    minutes two days. A period set for the model wins, on the Models page
+    (``model_overrides``) or in the experiment's ``model_params``; 0 or
+    blank there means one day. The classical backends fit that day as a
+    season only up to 96 steps (see ``longest_automatic_season``); a period
+    set explicitly is fitted as given. Call it after the overrides are
+    applied, on
+    every path that creates or restores a model, so the benchmark, the
+    holdout chart and the published forecast use one period.
+    """
+    if not hasattr(model, 'seasonal_period'):
+        return
+    name = getattr(model, 'name', None)
+    period = 0
+    for source in (
+        (getattr(app_config, 'model_overrides', None) or {}).get(name),
+        (getattr(exp_cfg, 'model_params', None) or {}).get(name),
+    ):
+        try:
+            explicit = int((source or {}).get('seasonal_period') or 0)
+        except (TypeError, ValueError):
+            explicit = 0
+        if explicit > 0:
+            period = explicit
+    params = {}
+    if period <= 0:
+        interval = max(1, int(getattr(exp_cfg, 'interval_minutes', 30) or 30))
+        period = max(1, int(round(1440 / interval)))
+        # A backend that refits per window bounds the day it will fit as a
+        # season by itself (the classical ones: 96 steps); past that the
+        # day stays its look-back and no season is fitted.
+        longest = getattr(model, 'longest_automatic_season', None)
+        if longest is not None:
+            params['seasonal_fit'] = period <= int(longest)
+    elif hasattr(model, 'seasonal_fit'):
+        params['seasonal_fit'] = True
+    try:
+        model.set_params(seasonal_period=period, **params)
+    except (ValueError, TypeError):
+        pass
 
 
 def _interval_is_asymmetric(exp_cfg) -> bool:
@@ -4674,37 +4842,18 @@ class MLForecastLabApp:
             f"{len(feature_cols)} features ({len(feature_cols) - n_cov} temporal + {n_cov} covariates)"
         )
 
-        # 4. Create feature_builder callback for BenchmarkRunner.
-        # Re-compute rolling stats per fold to prevent feature leakage.
-        # Windows scale with interval_minutes so the daily seasonality is
-        # captured at any sampling rate (legacy 30-min default → [6, 24, 72]).
-        _steps_per_hour = max(1, 60 // max(exp_cfg.interval_minutes, 1))
-        rolling_windows = [
-            max(2, 3 * _steps_per_hour),
-            max(3, 12 * _steps_per_hour),
-            max(4, 36 * _steps_per_hour),
-        ]
-
-        steps_per_day = max(1, 1440 // exp_cfg.interval_minutes)
-
-        def feature_builder(df_sub, config, purpose="train"):
-            # Shift before rolling so the feature at row t uses target[t-w..t-1]
-            # only. Without the shift pandas rolling includes target[t] (the
-            # value being predicted): target leakage for tree backends and
-            # a train/inference skew vs the recursive forecast which uses
-            # buf[-w:]. rebuild_fold_features also puts the shifts on the
-            # fold's own time grid, so they stay true offsets across a gap.
-            df_out = rebuild_fold_features(
-                df_sub.copy(), "target", exp_cfg.interval_minutes,
-                rolling_windows, steps_per_day,
-            )
-            cols = [c for c in df_out.columns if c != "target"]
-            X = df_out[cols].values.astype(np.float32)
-            # expected=True: a fold slice is shorter than the rolling
-            # windows' warm-up, so this fires by construction on every fold
-            # of every model. Nothing to learn from it here.
-            return _nan_to_num_guarded(
-                X, "benchmark fold matrix", cols, expected=True,
+        # 4. Create feature_builder callback for BenchmarkRunner, and name
+        # the covariates a forecast holds at their last reading (v2.62.0).
+        feature_builder = _fold_feature_builder(
+            df["y"], exp_cfg, "benchmark fold matrix",
+        )
+        held_covariates = _held_covariate_columns(
+            exp_cfg, combined.columns, missing_report["indicator_cols"],
+        )
+        if held_covariates:
+            logger.info(
+                f"  Covariates without a forecast, scored at their last "
+                f"reading before each forecast: {list(held_covariates)}"
             )
 
         # 5. Refresh models_enabled from config (picks up UI toggle changes)
@@ -4792,6 +4941,7 @@ class MLForecastLabApp:
                 # architecture choice tied to the target, not a hyperparam).
                 if 'output_activation' not in overrides:
                     _apply_output_activation(m, exp_cfg)
+                _apply_seasonal_period(m, exp_cfg, self.config)
                 models[model_name] = m
             except Exception as e:
                 logger.warning(
@@ -4804,7 +4954,10 @@ class MLForecastLabApp:
         # 6. Run benchmark model-by-model, updating web UI after each
         exp_cfg_dict = dataclasses.asdict(exp_cfg)
         metric_registry = get_metric_registry()
-        runner = BenchmarkRunner(exp_cfg_dict, feature_builder, metric_registry)
+        runner = BenchmarkRunner(
+            exp_cfg_dict, feature_builder, metric_registry,
+            held_covariates=held_covariates,
+        )
         fold_indices = runner._prepare_train_test_splits(combined)
 
         # Covariate regime mixing across folds.
@@ -4931,8 +5084,19 @@ class MLForecastLabApp:
             _future_cov_bench = _collect_train_future_covariates(
                 combined, exp_cfg,
             )
+            # v2.62.0: through future_periods - 1 steps after the last
+            # row. The windows of the last fold's final test rows reach
+            # that far, and without features there those rows were scored
+            # for tabular backends only. A covariate with known future
+            # values is held at its last value past the end of the
+            # history (the reindex in compute_known_future_features).
+            _bench_step = pd.Timedelta(minutes=int(exp_cfg.interval_minutes))
             bench_future_features_df = compute_known_future_features(
-                combined.index,
+                combined.index.append(pd.date_range(
+                    combined.index[-1] + _bench_step,
+                    periods=max(0, int(exp_cfg.future_periods) - 1),
+                    freq=_bench_step,
+                )),
                 add_temporal=True,
                 country=getattr(exp_cfg, 'country', None),
                 solar_lat_lon=_loc if _loc is not None else None,
@@ -5179,11 +5343,22 @@ class MLForecastLabApp:
             _cmp = published.get("production_comparison")
             if _cmp and not _cmp["same"] and np.isfinite(_cmp["improvement"]):
                 _imp = _cmp["improvement"]
+                # v2.62.0: the verdict is reached on the issue days whose
+                # forecasts share no target, against the best of every
+                # candidate; the line names both so it can be checked.
+                _basis = (
+                    f"{_cmp['n_blocks']} issue days with no shared targets, "
+                    + (
+                        f"{_cmp['min_blocks']} needed"
+                        if _cmp["verdict"] == "insufficient" else
+                        f"top of {_cmp['n_candidates']} candidates"
+                    )
+                )
                 logger.info(
                     f"  vs production model {_cmp['production']}: "
                     f"{_cmp['top']} CRPS {abs(_imp):.1%} "
                     f"{'lower' if _imp > 0 else 'higher'} over "
-                    f"{_cmp['n_days']} days ({_cmp['verdict']})"
+                    f"{_cmp['n_days']} days ({_cmp['verdict']}: {_basis})"
                 )
             if selection_metric != "crps" and runner.median_seeking_override():
                 logger.info(
@@ -5279,7 +5454,11 @@ class MLForecastLabApp:
         )
         y_train_hold = train_part["target"].values.astype(np.float32)
 
-        X_holdout = holdout_part[feature_cols].values.astype(np.float32)
+        # v2.62.0: the chart's one-step rows for a tabular backend, with
+        # the covariates a forecast holds at their last reading.
+        X_holdout = hold_covariates_at_last_reading(
+            combined, held_covariates, rows=np.arange(split_idx, len(combined)),
+        )[feature_cols].values.astype(np.float32)
         X_holdout = _nan_to_num_guarded(
             X_holdout, "holdout evaluation matrix", feature_cols,
         )
@@ -5321,6 +5500,7 @@ class MLForecastLabApp:
                         m.set_params(**overrides)
                     if 'output_activation' not in overrides:
                         _apply_output_activation(m, exp_cfg)
+                    _apply_seasonal_period(m, exp_cfg, self.config)
 
                     # Neural models need sliding window data
                     hold_seq_kwargs = {}
@@ -5510,6 +5690,7 @@ class MLForecastLabApp:
                         y_p = predict_sequence_with_context(
                             m, seq_X_ho,
                             grid_step_index(combined_holdout.index, _kept_ho),
+                            history=_wf['target'],
                         )
                         _y_holdout_display = holdout_part[target_col].values.astype(np.float32)
                         # Assemble a full-length display series: h=1 column
@@ -5765,6 +5946,7 @@ class MLForecastLabApp:
             logger.info(f"Applied {len(overrides)} override(s) for {prod_model_name}")
         if 'output_activation' not in overrides:
             _apply_output_activation(model, exp_cfg)
+        _apply_seasonal_period(model, exp_cfg, self.config)
         is_neural = model.is_neural
         logger.info(f"Training {prod_model_name} on {len(X)} samples...")
         train_start = time.time()
@@ -5977,6 +6159,7 @@ class MLForecastLabApp:
             def _predict_multihead():
                 return predict_sequence_with_context(
                     model, last_window, _steps_inf,
+                    history=_frame_tail_prod['target'],
                 )
 
             multi_pred = await asyncio.get_running_loop().run_in_executor(
@@ -6819,6 +7002,34 @@ class MLForecastLabApp:
         )
         return df, combined, missing_report
 
+    async def _known_future_training_features(
+        self, exp_cfg, window_frame, raw_cov_cols,
+    ):
+        """The known-future feature frame training windows are extended with.
+
+        Calendar and solar-physics columns are computed for the frame's own
+        timestamps; a covariate with role ``future`` or ``both`` contributes
+        its in-sample values, which at training time stand in for the
+        forecast the model will be given. Returns ``(future_features_df,
+        future_covariate_names)``. v2.62.0: shared by the production retrain
+        (``_build_training_windows``) and hyperparameter tuning, so a tuning
+        trial extends its windows with exactly what the retrain will.
+        """
+        from ml_forecast_lab.features import compute_known_future_features
+
+        loc = await self._get_site_location()
+        future_cov = _collect_train_future_covariates(window_frame, exp_cfg)
+        future_features_df = compute_known_future_features(
+            window_frame.index,
+            add_temporal=True,
+            country=getattr(exp_cfg, 'country', None),
+            solar_lat_lon=loc if loc is not None else None,
+            include_sun_elevation='sun_elevation' in raw_cov_cols,
+            include_clear_sky_ghi='clear_sky_ghi' in raw_cov_cols,
+            future_covariate_values=future_cov or None,
+        )
+        return future_features_df, list(future_cov)
+
     async def _build_training_windows(self, exp_cfg, combined, missing_report):
         """Build the extended (past + future-known) neural training windows.
 
@@ -6828,9 +7039,7 @@ class MLForecastLabApp:
         ``_retrain_and_cache`` unchanged so the replay tool builds windows
         through the same code.
         """
-        from ml_forecast_lab.features import (
-            create_sliding_windows, compute_known_future_features,
-        )
+        from ml_forecast_lab.features import create_sliding_windows
 
         raw_cov_cols = neural_covariate_columns(combined.columns)
         window_size = min(48, len(combined) // 3)
@@ -6855,11 +7064,7 @@ class MLForecastLabApp:
         # because their recursive inference path already passes
         # future temporal/solar features per horizon row; this
         # change brings the neural path to parity.
-        loc = await self._get_site_location()
-        solar_lat_lon = loc if loc is not None else None
-        include_sun_elevation = 'sun_elevation' in raw_cov_cols
-        include_clear_sky_ghi = 'clear_sky_ghi' in raw_cov_cols
-
+        #
         # User-configured future-role covariates (e.g. Solcast PV
         # forecast, met.no weather). The tree (recursive) inference
         # path always saw these at horizon positions via
@@ -6874,25 +7079,16 @@ class MLForecastLabApp:
         # timestamps.
         _win_rt = missing_report["window_frame"]
         _lm_rt = missing_report["window_label_mask"].to_numpy()
-        future_cov_for_neural = _collect_train_future_covariates(
-            _win_rt, exp_cfg
+        future_features_df, neural_future_cov_names = (
+            await self._known_future_training_features(
+                exp_cfg, _win_rt, raw_cov_cols,
+            )
         )
-        neural_future_cov_names = list(future_cov_for_neural)
         if neural_future_cov_names:
             logger.info(
                 f"  Neural future covariates (horizon-aware): "
                 f"{neural_future_cov_names}"
             )
-
-        future_features_df = compute_known_future_features(
-            _win_rt.index,
-            add_temporal=True,
-            country=getattr(exp_cfg, 'country', None),
-            solar_lat_lon=solar_lat_lon,
-            include_sun_elevation=include_sun_elevation,
-            include_clear_sky_ghi=include_clear_sky_ghi,
-            future_covariate_values=future_cov_for_neural or None,
-        )
         # Windows over the complete-grid frame with a label mask:
         # inputs are unbroken time spans (invented y cells flagged
         # via the y_missing channel), and a window is a training
@@ -7007,6 +7203,7 @@ class MLForecastLabApp:
             model.set_params(**overrides)
         if 'output_activation' not in overrides:
             _apply_output_activation(model, exp_cfg)
+        _apply_seasonal_period(model, exp_cfg, self.config)
 
         # Train
         is_neural = model.is_neural
@@ -7360,6 +7557,8 @@ class MLForecastLabApp:
                 model_name = meta["model_name"]
                 model = self.model_registry.create(model_name)
                 model.load(str(model_bin))
+                # A copy saved before v2.62.0 carries the 48-step default.
+                _apply_seasonal_period(model, exp_cfg, self.config)
 
                 # v2.52.3: disk holds whatever generation last persisted
                 # successfully, which is not necessarily the configured
@@ -7499,6 +7698,7 @@ class MLForecastLabApp:
             model_name = meta["model_name"]
             model = self.model_registry.create(model_name)
             model.load(str(model_dir / "model.bin"))
+            _apply_seasonal_period(model, exp_cfg, self.config)
             self._cached_models[exp_name] = _cache_entry_from_meta(
                 meta, model, exp_cfg,
             )
@@ -8926,8 +9126,11 @@ class MLForecastLabApp:
             loop = asyncio.get_running_loop()
             multi_pred = await loop.run_in_executor(
                 None,
+                # v2.62.0: history before the window from the live grid,
+                # not from the tail the model stored at its last retrain.
                 lambda: predict_sequence_with_context(
                     model, last_window, _steps_tick,
+                    history=_win_src['target'],
                 ),
             )
             multi_pred = multi_pred.ravel()
@@ -9416,29 +9619,15 @@ class MLForecastLabApp:
             df, features_df, exp_cfg, label="tuning",
         )
 
-        # Feature builder (same as _run_benchmark). Windows scale with
-        # interval_minutes so daily seasonality is captured at any rate.
-        _steps_per_hour = max(1, 60 // max(exp_cfg.interval_minutes, 1))
-        rolling_windows = [
-            max(2, 3 * _steps_per_hour),
-            max(3, 12 * _steps_per_hour),
-            max(4, 36 * _steps_per_hour),
-        ]
-        steps_per_day = max(1, 1440 // exp_cfg.interval_minutes)
-
-        def feature_builder(df_sub, config, purpose="train"):
-            df_out = rebuild_fold_features(
-                df_sub.copy(), "target", exp_cfg.interval_minutes,
-                rolling_windows, steps_per_day,
-            )
-            cols = [c for c in df_out.columns if c != "target"]
-            X = df_out[cols].values.astype(np.float32)
-            # expected=True: a fold slice is shorter than the rolling
-            # windows' warm-up, so this fires by construction on every
-            # fold of every trial. Nothing to learn from it here.
-            return _nan_to_num_guarded(
-                X, "tuning fold matrix", cols, expected=True,
-            )
+        # Feature builder and held covariates, as in _run_benchmark, so a
+        # trial is scored on the inputs the benchmark scores (v2.62.0).
+        feature_builder = _fold_feature_builder(
+            df["y"], exp_cfg, "tuning fold matrix",
+        )
+        held_covariates = _held_covariate_columns(
+            exp_cfg, combined.columns,
+            _tuning_missing_report["indicator_cols"],
+        )
 
         # Create runner with 1-fold CV for tuning speed. Walk-forward or
         # sliding-window is overkill when we're just looking for the
@@ -9449,15 +9638,11 @@ class MLForecastLabApp:
         exp_cfg_dict = dataclasses.asdict(exp_cfg)
         exp_cfg_dict["cv_folds"] = 1
         metric_registry = get_metric_registry()
-        runner = BenchmarkRunner(exp_cfg_dict, feature_builder, metric_registry)
-        fold_indices = runner._prepare_train_test_splits(combined)
+        runner = BenchmarkRunner(
+            exp_cfg_dict, feature_builder, metric_registry,
+            held_covariates=held_covariates,
+        )
 
-        # Pre-compute sliding windows once for neural models. The fold
-        # split is fixed across all trials (1-fold CV), so creating
-        # sliding windows inside run_single_model on every trial wastes
-        # both CPU and memory — on an RPi5, the redundant allocations
-        # compound across 30 trials and can trigger the OOM killer.
-        precomputed_sequences = None
         _is_neural_model = False
         try:
             _probe = self.model_registry.create(model_name)
@@ -9466,57 +9651,70 @@ class MLForecastLabApp:
         except Exception:
             pass
 
-        if _is_neural_model and fold_indices:
+        # v2.62.0: a sequence backend is searched on the windows the
+        # benchmark ranks it on and the production retrain trains it on —
+        # the past block followed by the known-future block. The runner
+        # builds them, from the known-future features the retrain uses
+        # (_known_future_training_features); nothing here builds windows.
+        # Tuning used to precompute past-only windows at this point: every
+        # trial trained a differently shaped model, and without the
+        # known-future block its test windows gave no full-horizon
+        # forecast, so the published-forecast score was never available
+        # and the search ran on the one-step error.
+        _win_tune = _tuning_missing_report["window_frame"]
+        _lm_tune = _tuning_missing_report["window_label_mask"]
+        tuning_future_features_df = None
+        if _is_neural_model:
             try:
-                from ml_forecast_lab.features import create_sliding_windows
-                target_col = 'target'
-                _neural_cov_cols = neural_covariate_columns(combined.columns)
-                future_periods_val = getattr(exp_cfg, 'future_periods', 48)
-                _horizon_steps = list(range(1, future_periods_val + 1))
+                tuning_future_features_df, _ = (
+                    await self._known_future_training_features(
+                        exp_cfg, _win_tune,
+                        neural_covariate_columns(combined.columns),
+                    )
+                )
+            except Exception as _e:
+                logger.warning(
+                    f"  Tuning future-feature build failed — trials fall "
+                    f"back to past-only windows: {_e}"
+                )
 
-                _win_tune = _tuning_missing_report["window_frame"]
-                _lm_tune = _tuning_missing_report["window_label_mask"]
-                precomputed_sequences = {}
-                for fi, (train_idx, _test_idx) in enumerate(fold_indices):
-                    _sup_train = combined.iloc[train_idx]
-                    # Fold windows over the complete-grid frame, sliced to
-                    # the fold's own wall-clock span, with the label mask —
-                    # same treatment as the benchmark runner's fold path.
-                    df_train_raw = _win_tune.loc[
-                        _sup_train.index[0]:_sup_train.index[-1]
-                    ]
-                    _lm_fold = _lm_tune.loc[
-                        _sup_train.index[0]:_sup_train.index[-1]
-                    ].to_numpy()
-                    _ws = min(48, len(_sup_train) // 3)
-                    if _ws >= 12:
-                        _sX, _sY, _cnames, _kept_tu = create_sliding_windows(
-                            df_train_raw, target_col, window_size=_ws,
-                            covariate_cols=_neural_cov_cols if _neural_cov_cols else None,
-                            add_temporal=True, horizon_steps=_horizon_steps,
-                            label_mask=_lm_fold,
-                        )
-                        from ml_forecast_lab.features import grid_step_index
-                        precomputed_sequences[fi] = {
-                            'seq_X': _sX, 'seq_y': _sY,
-                            'channel_names': _cnames,
-                            'window_size': _ws,
-                            'neural_cov_cols': _neural_cov_cols,
-                            'horizon_steps': _horizon_steps,
-                            # Absolute grid position of each window's first
-                            # row, for phase-aware backends (cyclenet).
-                            'window_step_index': grid_step_index(
-                                df_train_raw.index, _kept_tu,
-                            ),
-                        }
-                        logger.info(
-                            f"  Pre-computed sliding windows: "
-                            f"{_sX.shape[0]} samples × {_sX.shape[1]} steps "
-                            f"× {_sX.shape[2]} channels"
-                        )
-            except Exception as e:
-                logger.debug(f"  Sliding window pre-computation failed: {e}")
-                precomputed_sequences = None
+        def _search_over(frame):
+            """The fold and the window inputs of a search over ``frame``."""
+            _last = frame.index[-1]
+            return {
+                "frame": frame,
+                "folds": runner._prepare_train_test_splits(frame),
+                # Nothing after the frame's last row is offered to a fold.
+                "window_frame": _win_tune.loc[:_last],
+                "window_label_mask": _lm_tune.loc[:_last],
+                # Fold index -> training windows. The fold split is fixed
+                # across all trials (1-fold CV), so the runner builds the
+                # windows on the first fit and every later trial reuses
+                # them: creating sliding windows on every trial wastes
+                # both CPU and memory — on an RPi5, the redundant
+                # allocations compound across 30 trials and can trigger
+                # the OOM killer.
+                "windows": {} if _is_neural_model else None,
+            }
+
+        # v2.62.0: the last 20 % of the rows is held back for the
+        # default-versus-tuned comparison — no trial is trained or scored
+        # on it. The comparison used to be measured on rows every trial
+        # had already been scored on, so the improvement it showed was not
+        # an out-of-sample result. When rows cannot be held back the search
+        # takes every row and comparison_scope says the comparison is
+        # in-sample (decided here and after the default-parameter run).
+        n_rows = len(combined)
+        split_80 = int(n_rows * TUNING_SEARCH_FRACTION)
+        search = None
+        if 0 < split_80 < n_rows:
+            try:
+                search = _search_over(combined.iloc[:split_80])
+            except ValueError:
+                search = None
+        rows_held_back = search is not None
+        if search is None:
+            search = _search_over(combined)
 
         # Parameters that benefit from log-scale search
         LOG_PARAMS = {"learning_rate", "reg_alpha", "reg_lambda"}
@@ -9628,74 +9826,193 @@ class MLForecastLabApp:
                 f"Process RSS: {rss:.0f} MB | No cgroup limit detected"
             )
 
-        # --- Composite objective baseline ---
-        # Run one CV evaluation with the model's DEFAULT parameters first.
-        # The (mae, rmse, mase) of that run becomes the anchor used to
-        # normalise every subsequent trial's metrics. This lets Optuna
-        # optimise on a single composite scalar that weights all three
-        # metrics equally and is interpretable: composite = 1.0 means the
-        # trial matches default performance, < 1.0 means it improves.
+        # --- Default-parameter run ---
+        # One evaluation with the DEFAULT values of the parameters being
+        # tuned, on the fold and the score of every trial. It builds the
+        # fold's training windows, fixes the score the study minimises and
+        # gives the value a trial has to beat. v2.62.0: only the tunable
+        # parameters are set, as in a trial — passing the schema's
+        # non-tunable defaults too (loss_fn) gave this run a different loss
+        # from the trials it is compared with.
         baseline_params = {
             pname: spec.get("default")
             for pname, spec in param_schema.items()
-            if spec.get("default") is not None
+            if spec.get("tunable", True) is not False
+            and spec.get("default") is not None
         }
-        baseline_model = None
-        try:
-            baseline_model = self.model_registry.create(model_name, **baseline_params)
-            _apply_tuning_overrides(baseline_model)
-            _apply_experiment_neural_params(
-                baseline_model, exp_cfg, overrides=baseline_params
-            )
-            baseline_result = runner.run_single_model(
-                combined, baseline_model, fold_indices,
-                precomputed_sequences=precomputed_sequences,
-            )
-            baseline_mae = max(baseline_result.metrics.get("mae", 1.0), 1e-6)
-            baseline_rmse = max(baseline_result.metrics.get("rmse", 1.0), 1e-6)
-            baseline_mase = max(baseline_result.metrics.get("mase", 1.0), 1e-6)
-            logger.info(
-                f"  Baseline (default params): "
-                f"MAE={baseline_mae:.4f}, RMSE={baseline_rmse:.4f}, MASE={baseline_mase:.3f}"
-            )
-        except Exception as e:
-            logger.warning(
-                f"  Baseline trial failed ({e}); falling back to first-trial anchors"
-            )
-            baseline_mae = baseline_rmse = baseline_mase = None
-        finally:
+
+        # v2.62.0: one score per study, fixed by the first parameter set
+        # that is fitted: CRPS on the published forecast where the
+        # leaderboard selects on it (and it can be scored), otherwise the
+        # production metric one step ahead. The applied trial is the
+        # minimum of exactly this score, and it is stored per trial.
+        searched_on = {"basis": None, "metric": None}
+        _tz = getattr(self.config, "timezone", None) or None
+
+        def _evaluate(params, search_):
+            """Fit one parameter set on the search fold. Returns its
+            one-step metrics (empty when the fit failed in the fold) and,
+            where selection is made on the published forecast, its score
+            there (None when that could not be computed)."""
             import gc as _gc
-            del baseline_model
-            _gc.collect(0); _gc.collect(1); _gc.collect(2)
-            logger.info(
-                f"  Memory after baseline: {_get_available_mb():.0f} MB free "
-                f"| RSS: {_get_rss_mb():.0f} MB"
+            model = None
+            result = None
+            try:
+                model = self.model_registry.create(model_name, **params)
+                _apply_tuning_overrides(model)
+                _apply_experiment_neural_params(model, exp_cfg, overrides=params)
+                result = runner.run_single_model(
+                    search_["frame"], model, search_["folds"],
+                    precomputed_sequences=search_["windows"],
+                    future_features_df=tuning_future_features_df,
+                    window_frame=search_["window_frame"],
+                    window_label_mask=search_["window_label_mask"],
+                )
+                metrics = dict(result.metrics)
+                published = None
+                # v2.58.0: where selection is made on the published
+                # forecast, tuning searches on it too, so the tuned model
+                # is tuned for what the leaderboard will rank.
+                if (
+                    metrics and searched_on["basis"] != "one_step"
+                    and runner.selects_on_published_forecast()
+                ):
+                    try:
+                        published = runner.published_objective(
+                            search_["frame"], result, tz=_tz,
+                        )
+                    except Exception as e:
+                        logger.warning(
+                            f"  Published-forecast score failed: {e}"
+                        )
+                return {"metrics": metrics, "published": published}
+            finally:
+                del model
+                del result
+                _gc.collect(0); _gc.collect(1); _gc.collect(2)
+
+        def _searched_value(run):
+            """The value the study minimises for one evaluated parameter
+            set, or None when it has none. Every trial is compared on one
+            scale: once the study is on the published forecast, a trial
+            whose forecast cannot be scored there is unscored, never ranked
+            by a one-step error among trials ranked by CRPS."""
+            metrics = run["metrics"]
+            if not metrics:
+                return None
+            if searched_on["basis"] is None:
+                if run["published"] is not None:
+                    searched_on.update(basis="published_forecast", metric="crps")
+                else:
+                    # Falls back to MAE if production_metric is missing
+                    # from the result (crps is scored on the published
+                    # forecast only).
+                    _pm = exp_cfg.production_metric
+                    searched_on.update(
+                        basis="one_step",
+                        metric=_pm if _pm in metrics else "mae",
+                    )
+                tuning_state.objective_basis = searched_on["basis"]
+                tuning_state.objective_metric = searched_on["metric"]
+                tuning_state.objective_label = _tuning_objective_label(
+                    searched_on["basis"], searched_on["metric"],
+                )
+                tuning_state.objective_fallback = bool(
+                    searched_on["basis"] == "one_step"
+                    and runner.selects_on_published_forecast()
+                )
+                logger.info(
+                    f"  Search score: {tuning_state.objective_label}"
+                    + (
+                        " (the history is too short to score the "
+                        "published forecast)"
+                        if tuning_state.objective_fallback else ""
+                    )
+                )
+            value = (
+                run["published"]
+                if searched_on["basis"] == "published_forecast"
+                else metrics.get(searched_on["metric"])
+            )
+            if value is None or not np.isfinite(value):
+                return None
+            return float(value)
+
+        loop = asyncio.get_running_loop()
+
+        async def _default_run(search_):
+            try:
+                return await loop.run_in_executor(
+                    None, lambda: _evaluate(baseline_params, search_),
+                )
+            except Exception as e:
+                logger.warning(f"  Default-parameter run failed ({e})")
+                return None
+
+        def _falls_short(run, search_):
+            """Whether ``search_``'s rows are too few for the search this
+            experiment calls for: a sequence backend got no training
+            windows, or selection is made on the published forecast and
+            none could be scored."""
+            if _is_neural_model and not search_["windows"]:
+                return True
+            return bool(
+                runner.selects_on_published_forecast()
+                and run["published"] is None
             )
 
-        # Mutable anchors so the first valid trial can become the baseline if
-        # the explicit baseline trial above failed.
-        anchor = {"mae": baseline_mae, "rmse": baseline_rmse, "mase": baseline_mase}
-
-        def _composite_score(mae, rmse, mase):
-            """Average of (metric / baseline) across MAE, RMSE, MASE.
-
-            Lower is better; 1.0 = matches baseline; 0.5 = half the average error.
-            Returns +inf for failed trials.
-            """
-            if not all(np.isfinite([mae, rmse, mase])):
-                return float("inf")
-            return float(np.mean([
-                mae / anchor["mae"],
-                rmse / anchor["rmse"],
-                mase / anchor["mase"],
-            ]))
+        default_run = await _default_run(search)
+        if (
+            rows_held_back and default_run is not None
+            and default_run["metrics"] and _falls_short(default_run, search)
+        ):
+            # v2.62.0: with a fifth of the rows held back, the rest is too
+            # short to be searched the way this experiment is ranked. The
+            # parameters applied matter more than the comparison shown
+            # beside them: if every row together is long enough, the
+            # search takes every row and the comparison is in-sample.
+            _all_rows = _search_over(combined)
+            _all_run = await _default_run(_all_rows)
+            if (
+                _all_run is not None and _all_run["metrics"]
+                and not _falls_short(_all_run, _all_rows)
+            ):
+                search, default_run, rows_held_back = _all_rows, _all_run, False
+        default_value = (
+            _searched_value(default_run) if default_run is not None else None
+        )
+        tuning_state.default_objective = default_value
+        tuning_state.comparison_scope = (
+            "held_out" if rows_held_back else "in_sample"
+        )
+        tuning_state.search_end = search["frame"].index[-1].isoformat()
+        if rows_held_back:
+            logger.info(
+                f"  Search rows: {len(search['frame'])} of {n_rows}; the "
+                f"last {n_rows - split_80} are held back for the "
+                f"default-versus-tuned comparison"
+            )
+        else:
+            logger.info(
+                f"  Search rows: all {n_rows} — the history is too short "
+                f"to hold rows back, so the default-versus-tuned "
+                f"comparison is in-sample"
+            )
+        if default_value is not None:
+            logger.info(
+                f"  Default parameters: "
+                f"{tuning_state.objective_label}={default_value:.4f}"
+            )
+        logger.info(
+            f"  Memory after default run: {_get_available_mb():.0f} MB free "
+            f"| RSS: {_get_rss_mb():.0f} MB"
+        )
 
         # Memory threshold: abort tuning if available RAM drops below this.
         # Leaves headroom for the OS, HA core, and other addon processes.
         MEM_FLOOR_MB = 256
 
         def objective(trial):
-            import gc as _gc
             t_start = _time.time()
 
             # --- Memory pressure check BEFORE starting a new trial ---
@@ -9727,7 +10044,7 @@ class MLForecastLabApp:
 
             # Emit a trial-start log line so the user can see an
             # in-flight trial rather than waiting in silence for the
-            # completion line. The previous-trial composite is already
+            # completion line. The previous trial's score is already
             # logged on completion, so between that and this line the
             # transition from one trial to the next is always visible.
             logger.info(
@@ -9735,79 +10052,44 @@ class MLForecastLabApp:
                 f"Trial {trial.number} starting: params={params}"
             )
 
-            model = None
-            result = None
+            value = None
             try:
-                model = self.model_registry.create(model_name, **params)
-                _apply_tuning_overrides(model)
-                _apply_experiment_neural_params(model, exp_cfg, overrides=params)
-                result = runner.run_single_model(
-                    combined, model, fold_indices,
-                    precomputed_sequences=precomputed_sequences,
-                )
-                mae = result.metrics.get("mae", float("inf"))
-                rmse = result.metrics.get("rmse", float("inf"))
-                mase = result.metrics.get("mase", float("inf"))
-                # Tuning objective tracks the user's selected production
-                # metric. Falls back to MAE if production_metric is missing
-                # from the result (e.g. seasonal_mase before the runner
-                # registered it).
-                primary = result.metrics.get(
-                    exp_cfg.production_metric,
-                    result.metrics.get("mae", float("inf")),
-                )
-                # v2.58.0: where selection is made on the published
-                # forecast, tuning searches on it too, so the tuned model
-                # is tuned for what the leaderboard will rank.
-                if runner.selects_on_published_forecast():
-                    _pub = runner.published_objective(
-                        combined, result,
-                        tz=getattr(self.config, "timezone", None) or None,
-                    )
-                    if _pub is not None:
-                        primary = _pub
+                run = _evaluate(params, search)
+                mae = run["metrics"].get("mae", float("inf"))
+                rmse = run["metrics"].get("rmse", float("inf"))
+                mase = run["metrics"].get("mase", float("inf"))
+                value = _searched_value(run)
                 status = "completed"
             except Exception as e:
                 logger.warning(f"  Trial {trial.number} failed: {e}", exc_info=True)
                 mae = float("inf")
                 rmse = float("inf")
                 mase = float("inf")
-                primary = float("inf")
                 status = "failed"
-            finally:
-                del model
-                del result
-                _gc.collect(0); _gc.collect(1); _gc.collect(2)
 
-            # Lazily seed the anchor if the explicit baseline run failed
-            if anchor["mae"] is None and status == "completed":
-                anchor["mae"] = max(mae, 1e-6)
-                anchor["rmse"] = max(rmse, 1e-6)
-                anchor["mase"] = max(mase, 1e-6)
-                logger.info(
-                    f"  Anchoring composite to trial {trial.number}: "
-                    f"MAE={mae:.4f}, RMSE={rmse:.4f}, MASE={mase:.3f}"
-                )
-
-            # Optuna minimises the user's chosen production_metric directly so
-            # tuning, model selection, and the leaderboard agree on what
-            # "better" means. The composite is still computed for the trial
-            # log but no longer drives the search direction.
-            composite = primary if np.isfinite(primary) else float("inf")
+            # Optuna minimises the study's score directly so tuning, model
+            # selection, and the leaderboard agree on what "better" means.
+            # An unscored trial is +inf to the sampler and has no value in
+            # the result.
+            score = value if value is not None else float("inf")
 
             duration = _time.time() - t_start
 
             trial_result = TuningTrialResult(
                 trial_id=trial.number, params=params,
                 mae=round(mae, 6), rmse=round(rmse, 6), mase=round(mase, 4),
+                objective=value,
                 duration_seconds=round(duration, 1), status=status,
             )
             tuning_state.trials.append(trial_result)
             tuning_state.completed_trials = len(tuning_state.trials)
 
-            # Update best so far based on composite score
-            if composite < (tuning_state.best_score or float("inf")):
-                tuning_state.best_score = round(composite, 6)
+            # Best so far, on the score the study minimises
+            if value is not None and (
+                tuning_state.best_score is None
+                or value < tuning_state.best_score
+            ):
+                tuning_state.best_score = value
                 tuning_state.best_params = params
                 tuning_state.best_trial_id = trial.number
 
@@ -9815,13 +10097,14 @@ class MLForecastLabApp:
             _rss_after = _get_rss_mb()
             logger.info(
                 f"  [{tuning_state.completed_trials}/{n_trials}] "
-                f"Trial {trial.number}: composite={composite:.4f} "
+                f"Trial {trial.number}: "
+                f"{tuning_state.objective_label or 'score'}={score:.4f} "
                 f"(MAE={mae:.4f}, RMSE={rmse:.4f}, MASE={mase:.3f}) "
                 f"{'best ' if trial.number == tuning_state.best_trial_id else ''}"
                 f"{duration:.1f}s | avail={_avail_after:.0f} MB, RSS={_rss_after:.0f} MB"
             )
 
-            return composite
+            return score
 
         # Create and run Optuna study.
         # Cap total wall-clock time to 30 minutes for every backend.
@@ -9838,7 +10121,6 @@ class MLForecastLabApp:
         study = optuna.create_study(direction="minimize", sampler=sampler)
         study_timeout = 30 * 60
 
-        loop = asyncio.get_running_loop()
         await loop.run_in_executor(
             None,
             lambda: study.optimize(
@@ -9857,181 +10139,240 @@ class MLForecastLabApp:
             tuning_state.completed_trials = actual_trials
             tuning_state.n_trials = actual_trials  # Update so UI shows correct count
 
-        # Finalise: select best trial by composite ranking across MAE, RMSE, MASE
-        # (Optuna minimised MAE to guide the search, but the winner is picked
-        # by average rank across all three metrics for robustness.)
-        valid_trials = [t for t in tuning_state.trials if t.status == "completed" and t.mae < 1e6]
+        # v2.62.0: the applied trial is the one with the lowest value of
+        # the score the study minimised (the first of them on a tie). It
+        # used to be the trial with the best average rank on one-step MAE,
+        # RMSE and MASE: a different trial from the one the search found
+        # whenever the study minimised anything else — the published
+        # forecast, or a production_metric such as rmse — and on burst-type
+        # demand one that scored worse than the default parameters.
+        valid_trials = [
+            t for t in tuning_state.trials
+            if t.status == "completed" and t.objective is not None
+        ]
         if valid_trials:
-            for metric_key in ("mae", "rmse", "mase"):
-                sorted_by = sorted(valid_trials, key=lambda t: getattr(t, metric_key))
-                for rank, t in enumerate(sorted_by):
-                    if not hasattr(t, '_ranks'):
-                        t._ranks = []
-                    t._ranks.append(rank + 1)
-
-            best_trial = min(valid_trials, key=lambda t: np.mean(t._ranks))
+            best_trial = min(valid_trials, key=lambda t: t.objective)
             tuning_state.best_trial_id = best_trial.trial_id
             tuning_state.best_params = best_trial.params
-            tuning_state.best_score = best_trial.mae
-
-            # Clean up temp attribute
-            for t in valid_trials:
-                if hasattr(t, '_ranks'):
-                    del t._ranks
+            tuning_state.best_score = best_trial.objective
 
             logger.info(f"")
-            logger.info(f"  Tuning Complete — Best trial #{best_trial.trial_id} "
-                        f"(MAE={best_trial.mae:.4f}, RMSE={best_trial.rmse:.4f}, MASE={best_trial.mase:.3f})")
+            logger.info(
+                f"  Tuning Complete — Best trial #{best_trial.trial_id}: "
+                f"{tuning_state.objective_label}={best_trial.objective:.4f}"
+                + (
+                    f" (default parameters: {default_value:.4f})"
+                    if default_value is not None else ""
+                )
+                + f" | MAE={best_trial.mae:.4f}, RMSE={best_trial.rmse:.4f}, "
+                  f"MASE={best_trial.mase:.3f}"
+            )
             logger.info(f"  Best params: {best_trial.params}")
         else:
+            tuning_state.best_trial_id = None
+            tuning_state.best_params = None
+            tuning_state.best_score = None
             logger.warning(f"  Tuning Complete — no valid trials")
 
-        # Run holdout comparison: default params vs tuned params
-        try:
-            logger.info(f"  Running holdout comparison...")
-            feature_cols = [c for c in combined.columns if c != "target"]
-            split_80 = int(len(combined) * 0.8)
-            X_all = combined[feature_cols].values.astype(np.float32)
-            X_all = _nan_to_num_guarded(
-                X_all, "tuning holdout matrix", feature_cols,
-            )
-            y_all = combined["target"].values.astype(np.float32)
-            X_tr_h, X_te_h = X_all[:split_80], X_all[split_80:]
-            y_tr_h, y_te_h = y_all[:split_80], y_all[split_80:]
-            holdout_ts = [t.isoformat() for t in combined.index[split_80:]]
+        # Default-versus-tuned comparison, one step ahead, on the last 20 %
+        # of the rows; both parameter sets are refitted on the rows before
+        # them. v2.62.0: those rows were held back from the search unless
+        # comparison_scope is in_sample, and a sequence backend is refitted
+        # on the windows the production retrain builds
+        # (_build_training_windows) instead of on past-only windows.
+        if tuning_state.best_params is not None and 0 < split_80 < n_rows:
+            try:
+                logger.info(f"  Running holdout comparison...")
+                feature_cols = [c for c in combined.columns if c != "target"]
+                X_all = combined[feature_cols].values.astype(np.float32)
+                X_all = _nan_to_num_guarded(
+                    X_all, "tuning holdout matrix", feature_cols,
+                )
+                y_all = combined["target"].values.astype(np.float32)
+                X_tr_h = X_all[:split_80]
+                # v2.62.0: the comparison rows of a tabular backend carry
+                # the covariates a forecast holds at their last reading,
+                # as the search's test rows and the benchmark's holdout
+                # chart do.
+                X_te_h = _nan_to_num_guarded(
+                    hold_covariates_at_last_reading(
+                        combined, held_covariates,
+                        rows=np.arange(split_80, n_rows),
+                    )[feature_cols].values.astype(np.float32),
+                    "tuning comparison matrix", feature_cols,
+                )
+                y_tr_h, y_te_h = y_all[:split_80], y_all[split_80:]
+                holdout_index = combined.index[split_80:]
 
-            # For neural models, build proper sliding-window inputs.
-            # The flat-feature path (m.fit(X, y) + m.predict(X)) produces
-            # garbage for CNNs/LSTMs because _reshape_to_sequences() can't
-            # reconstruct the temporal structure the model needs.
-            _ho_seq_train = None
-            _ho_seq_test = None
-            _ho_seq_test_steps = None
-            _ho_window_size = None
-            if _is_neural_model:
-                try:
+                # For neural models, build proper sliding-window inputs.
+                # The flat-feature path (m.fit(X, y) + m.predict(X)) produces
+                # garbage for CNNs/LSTMs because _reshape_to_sequences() can't
+                # reconstruct the temporal structure the model needs.
+                _ho_seq = None
+                if _is_neural_model:
                     from ml_forecast_lab.features import (
                         create_sliding_windows, grid_step_index,
-                    )
-                    pc_fold = (precomputed_sequences or {}).get(0, {})
-                    _ho_window_size = pc_fold.get('window_size', min(48, split_80 // 3))
-                    _ho_cov_cols = pc_fold.get('neural_cov_cols', [])
-                    _ho_horizon_steps = pc_fold.get('horizon_steps', list(range(1, int(getattr(exp_cfg, 'future_periods', 48)) + 1)))
-                    if _ho_window_size >= 12:
-                        # Same complete-grid treatment as everywhere else:
-                        # train windows may not read an unmeasured label,
-                        # and test windows are placed by the timestamp of
-                        # the label they predict.
-                        _win_t = _tuning_missing_report["window_frame"]
-                        _lm_t = _tuning_missing_report["window_label_mask"]
-                        _split_ts = combined.index[split_80 - 1]
-                        df_train_ho = _win_t.loc[:_split_ts]
-                        sX, sY, ch, _kept_ho_tr = create_sliding_windows(
-                            df_train_ho, 'target', window_size=_ho_window_size,
-                            covariate_cols=_ho_cov_cols if _ho_cov_cols else None,
-                            add_temporal=True, horizon_steps=_ho_horizon_steps,
-                            label_mask=_lm_t.loc[:_split_ts].to_numpy(),
-                        )
-                        _ho_seq_train = {
-                            'seq_X': sX, 'seq_y': sY, 'channel_names': ch,
-                            # Absolute grid positions for phase-aware
-                            # backends (cyclenet).
-                            'window_step_index': grid_step_index(
-                                df_train_ho.index, _kept_ho_tr,
-                            ),
-                        }
-                        # Test windows: bridge across train/test boundary for
-                        # context — window_size grid rows on the frame's own
-                        # contiguous index.
-                        _te_pos = _win_t.index.get_loc(combined.index[split_80])
-                        df_test_ho = _win_t.iloc[max(0, _te_pos - _ho_window_size):]
-                        tX, _, _, _kept_te = create_sliding_windows(
-                            df_test_ho, 'target', window_size=_ho_window_size,
-                            covariate_cols=_ho_cov_cols if _ho_cov_cols else None,
-                            add_temporal=True, horizon_steps=[1],
-                            label_mask=_lm_t.iloc[
-                                max(0, _te_pos - _ho_window_size):
-                            ].to_numpy(),
-                        )
-                        _ho_seq_test = tX
-                        _ho_seq_test_steps = grid_step_index(
-                            df_test_ho.index, _kept_te,
-                        )
-                        _ho_test_label_ts = df_test_ho.index[
-                            np.asarray(_kept_te) + _ho_window_size
-                        ]
-                        logger.info(
-                            f"  Holdout sliding windows: train={sX.shape}, test={tX.shape}"
-                        )
-                except Exception as e:
-                    logger.debug(f"  Holdout sliding window build failed: {e}")
-                    _ho_seq_train = None
-
-            def _run_holdout(params):
-                import gc as _gc
-                m = self.model_registry.create(model_name, **params)
-                _apply_output_activation(m, exp_cfg)
-                _apply_experiment_neural_params(m, exp_cfg, overrides=params)
-                if _ho_seq_train is not None:
-                    # Neural path: proper sliding windows
-                    m.fit(
-                        X_tr_h[-len(_ho_seq_train['seq_y']):],
-                        _ho_seq_train['seq_y'],
-                        sequence_data=_ho_seq_train['seq_X'],
-                        channel_names=_ho_seq_train['channel_names'],
-                        window_step_index=_ho_seq_train.get('window_step_index'),
                     )
                     from ml_forecast_lab.models.base import (
                         predict_sequence_with_context,
                     )
-                    p = predict_sequence_with_context(
-                        m, _ho_seq_test, _ho_seq_test_steps,
+                    # Same complete-grid treatment as everywhere else:
+                    # train windows may not read an unmeasured label, and
+                    # test windows are placed by the timestamp of the
+                    # label they predict.
+                    _split_ts = combined.index[split_80 - 1]
+                    _ho_windows = await self._build_training_windows(
+                        exp_cfg, combined.iloc[:split_80],
+                        {
+                            "window_frame": _win_tune.loc[:_split_ts],
+                            "window_label_mask": _lm_tune.loc[:_split_ts],
+                        },
                     )
-                    if p.ndim == 2:
-                        p = p[:, 0]  # h=1 predictions
-                    # Align to test actuals by the timestamp each window's
-                    # label carries — exact under gaps, and identical to
-                    # the old tail-trim when the data has none.
-                    n_test = len(y_te_h)
-                    aligned = np.full(n_test, np.nan, dtype=np.float64)
-                    _pos = combined.index[split_80:].get_indexer(
-                        _ho_test_label_ts
+                    if _ho_windows is None or tuning_future_features_df is None:
+                        raise ValueError(
+                            "the rows before the comparison rows give no "
+                            "training windows"
+                        )
+                    _, _ho_seq_y, _, _ho_fit_kwargs = _ho_windows
+                    _ho_window_size = _ho_fit_kwargs['past_window_size']
+                    _ho_cov_cols = neural_covariate_columns(combined.columns)
+                    # Test windows: bridge across the train/test boundary
+                    # for context — window_size grid rows on the frame's
+                    # own contiguous index — and carry the known-future
+                    # block the model was fitted with, so each needs every
+                    # step of the horizon inside the frame: the last
+                    # future_periods − 1 comparison rows get no one-step
+                    # prediction.
+                    _te_from = max(
+                        0,
+                        _win_tune.index.get_loc(holdout_index[0])
+                        - _ho_window_size,
                     )
-                    _hit = _pos >= 0
-                    aligned[_pos[_hit]] = np.asarray(p, dtype=np.float64)[
-                        : len(_ho_test_label_ts)
-                    ][_hit]
-                    p = aligned
-                else:
-                    # Tree path: flat features
-                    m.fit(X_tr_h, y_tr_h, feature_names=feature_cols)
-                    p = m.predict(X_te_h)
-                    p = p.ravel() if p.ndim > 1 else p
-                del m
-                _gc.collect()
-                return p.tolist()
+                    df_test_ho = _win_tune.iloc[_te_from:]
+                    _ho_test_X, _, _, _kept_te = create_sliding_windows(
+                        df_test_ho, 'target', window_size=_ho_window_size,
+                        covariate_cols=_ho_cov_cols if _ho_cov_cols else None,
+                        add_temporal=True,
+                        horizon_steps=list(range(
+                            1, int(getattr(exp_cfg, 'future_periods', 48)) + 1,
+                        )),
+                        future_features_df=tuning_future_features_df,
+                        label_mask=_lm_tune.iloc[_te_from:].to_numpy(),
+                        mask_horizons=[1],
+                    )
+                    _ho_seq = {
+                        'seq_y': _ho_seq_y,
+                        'fit_kwargs': _ho_fit_kwargs,
+                        'test_X': _ho_test_X,
+                        'kept': _kept_te,
+                        # Absolute grid positions for phase-aware
+                        # backends (cyclenet).
+                        'test_steps': grid_step_index(
+                            df_test_ho.index, _kept_te,
+                        ),
+                        'test_index': df_test_ho.index,
+                    }
+                    logger.info(
+                        f"  Holdout sliding windows: "
+                        f"train={_ho_fit_kwargs['sequence_data'].shape}, "
+                        f"test={_ho_test_X.shape}"
+                    )
 
-            # Default params holdout
-            default_overrides = dict(self.config.model_overrides.get(model_name, {}))
-            preds_default = await loop.run_in_executor(None, lambda: _run_holdout(default_overrides))
-            default_mae = float(np.nanmean(np.abs(y_te_h - np.array(preds_default))))
+                def _run_holdout(params):
+                    """One parameter set refitted on the rows before the
+                    comparison rows. Returns its one-step prediction per
+                    comparison row (NaN where there is none) and the
+                    series the chart shows."""
+                    import gc as _gc
+                    m = self.model_registry.create(model_name, **params)
+                    _apply_output_activation(m, exp_cfg)
+                    _apply_experiment_neural_params(m, exp_cfg, overrides=params)
+                    if _ho_seq is not None:
+                        # Neural path: the production retrain's windows
+                        m.fit(
+                            X_tr_h[-len(_ho_seq['seq_y']):],
+                            _ho_seq['seq_y'],
+                            **_ho_seq['fit_kwargs'],
+                        )
+                        p = predict_sequence_with_context(
+                            m, _ho_seq['test_X'], _ho_seq['test_steps'],
+                            history=_win_tune['target'],
+                        )
+                        # Align to test actuals by the timestamp each
+                        # window's label carries — exact under gaps.
+                        one_step = _holdout_display_from_kept_windows(
+                            p[:, :1] if p.ndim == 2 else p,
+                            _ho_seq['kept'], _ho_seq['test_index'],
+                            _ho_window_size, holdout_index,
+                        )
+                        # The chart continues over the trailing rows with
+                        # the last window's later steps, as the benchmark's
+                        # holdout chart does; the MAE does not use them.
+                        shown = _holdout_display_from_kept_windows(
+                            p, _ho_seq['kept'], _ho_seq['test_index'],
+                            _ho_window_size, holdout_index,
+                        )
+                    else:
+                        # Tree path: flat features
+                        m.fit(X_tr_h, y_tr_h, feature_names=feature_cols)
+                        p = m.predict(X_te_h)
+                        one_step = shown = np.asarray(
+                            p.ravel() if p.ndim > 1 else p, dtype=np.float64,
+                        )
+                    del m
+                    _gc.collect()
+                    return (
+                        np.asarray(one_step, dtype=np.float64),
+                        np.asarray(shown, dtype=np.float64),
+                    )
 
-            # Tuned params holdout
-            best_params = tuning_state.best_params or dict(study.best_params)
-            preds_tuned = await loop.run_in_executor(None, lambda: _run_holdout(best_params))
-            tuned_mae = float(np.nanmean(np.abs(y_te_h - np.array(preds_tuned))))
+                # Default params holdout
+                default_overrides = dict(self.config.model_overrides.get(model_name, {}))
+                pred_default, shown_default = await loop.run_in_executor(
+                    None, lambda: _run_holdout(default_overrides),
+                )
 
-            tuning_state.holdout_timestamps = holdout_ts
-            tuning_state.holdout_actuals = [float(v) for v in y_te_h]
-            tuning_state.holdout_default = [float(v) for v in preds_default]
-            tuning_state.holdout_tuned = [float(v) for v in preds_tuned]
-            tuning_state.default_mae = round(default_mae, 6)
-            tuning_state.tuned_mae = round(tuned_mae, 6)
-            tuning_state.best_score = round(tuned_mae, 6)
+                # Tuned params holdout
+                best_params = tuning_state.best_params
+                pred_tuned, shown_tuned = await loop.run_in_executor(
+                    None, lambda: _run_holdout(best_params),
+                )
 
-            logger.info(f"  Holdout: default MAE={default_mae:.4f}, tuned MAE={tuned_mae:.4f}")
-        except Exception as e:
-            logger.warning(f"  Holdout comparison failed: {e}", exc_info=True)
+                # Both on the rows where each has a one-step prediction
+                # and the label was measured.
+                _scored = (
+                    np.isfinite(pred_default) & np.isfinite(pred_tuned)
+                    & np.isfinite(y_te_h)
+                )
+                if not _scored.any():
+                    raise ValueError(
+                        "no comparison row has a one-step prediction"
+                    )
+                default_mae = float(np.mean(np.abs(y_te_h - pred_default)[_scored]))
+                tuned_mae = float(np.mean(np.abs(y_te_h - pred_tuned)[_scored]))
+
+                def _points(values):
+                    return [
+                        float(v) if np.isfinite(v) else None for v in values
+                    ]
+
+                tuning_state.holdout_timestamps = [
+                    t.isoformat() for t in holdout_index
+                ]
+                tuning_state.holdout_actuals = _points(y_te_h)
+                tuning_state.holdout_default = _points(shown_default)
+                tuning_state.holdout_tuned = _points(shown_tuned)
+                tuning_state.default_mae = round(default_mae, 6)
+                tuning_state.tuned_mae = round(tuned_mae, 6)
+
+                logger.info(
+                    f"  {'Holdout' if rows_held_back else 'In-sample'} "
+                    f"comparison ({int(_scored.sum())} rows, one step "
+                    f"ahead): default MAE={default_mae:.4f}, "
+                    f"tuned MAE={tuned_mae:.4f}"
+                )
+            except Exception as e:
+                logger.warning(f"  Holdout comparison failed: {e}", exc_info=True)
 
         tuning_state.status = "completed"
         logger.info(f"{'=' * 60}")
@@ -10179,6 +10520,10 @@ class MLForecastLabApp:
                         continue
 
                     feature_cols = [c for c in combined.columns if c != "target"]
+                    held_arm = _held_covariate_columns(
+                        exp_cfg, combined.columns,
+                        _arm_missing_report["indicator_cols"],
+                    )
 
                     # Split point used by both branches (80/20)
                     split = int(len(combined) * 0.8)
@@ -10190,6 +10535,7 @@ class MLForecastLabApp:
                         model.set_params(**overrides)
                     if 'output_activation' not in overrides:
                         _apply_output_activation(model, exp_cfg)
+                    _apply_seasonal_period(model, exp_cfg, self.config)
                     # Honour Settings-level neural params (loss_fn,
                     # optimiser) so covariate analysis
                     # minimises the SAME objective as the main benchmark.
@@ -10292,6 +10638,7 @@ class MLForecastLabApp:
                             y_pred_full = predict_sequence_with_context(
                                 model, seq_X_te,
                                 grid_step_index(bridge.index, _kept_te),
+                                history=_win_arm[target_col],
                             )
                             if y_pred_full.ndim == 2:
                                 _h1 = y_pred_full[:, 0].astype(np.float32)
@@ -10318,6 +10665,20 @@ class MLForecastLabApp:
                             y_all = combined["target"].values.astype(np.float32)
                             X_tr, X_te = X[:split], X[split:]
                             y_tr_for_naive, y_te = y_all[:split], y_all[split:]
+                            # v2.62.0: evaluation rows carry a covariate
+                            # without a forecast at its last reading, so
+                            # an arm shows what that covariate is worth to
+                            # a forecast, not what its reading from the
+                            # predicted interval would be worth.
+                            if held_arm:
+                                X_te = _nan_to_num_guarded(
+                                    hold_covariates_at_last_reading(
+                                        combined, held_arm,
+                                        rows=np.arange(split, len(combined)),
+                                    )[feature_cols].values.astype(np.float32),
+                                    "covariate-analysis tree matrix",
+                                    feature_cols,
+                                )
 
                             model.fit(
                                 X_tr, y_tr_for_naive, feature_names=feature_cols,

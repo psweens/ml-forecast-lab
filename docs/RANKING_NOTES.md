@@ -36,6 +36,17 @@ Bootstrap CIs are computed by:
    recomputing step 3 on each resample, taking the 2.5 / 97.5 percentile of
    the resulting mean-rank distribution per model.
 
+Every backend is scored on the same rows of a fold and its scaled errors
+use the same scale (v2.62.0). A sequence backend's extended windows need a
+row for every step of the horizon; each fold is given the
+`future_periods − 1` grid rows after it for that purpose (as future-block
+positions only, never as inputs or labels), so the fold's last rows have a
+window too. Before, a sequence backend was scored on the head of each fold
+and a tabular backend on all of it. `mase` and `seasonal_mase` divide by the
+naive error over the fold's own training labels for every backend; a
+sequence backend used to supply its windows' labels instead, which start
+`window_size` rows in and stop `future_periods` rows short.
+
 A model is only ranked if it completed **every** fold. Models that errored
 on one or more folds appear under "Did not complete" rather than being
 silently ranked last — last-place phantoms would otherwise inflate the
@@ -121,13 +132,24 @@ outranks a correctly-levelled one.
 `BenchmarkRunner.score_published_forecasts` scores the published forecast
 instead: inside each test fold the fold's trained model issues a
 `future_periods`-step forecast from up to 24 issue times, seven steps apart
-(recursive for a tabular backend, with the frame's measured covariates as
-known-future inputs; the multi-horizon head's own output for a sequence
-backend). `benchmark.horizon` scores those with CRPS, RMSE, level bias and
+(recursive for a tabular backend; the multi-horizon head's own output for a
+sequence backend). In the recursive forecast a covariate with a forecast
+of its own takes the frame's measured values as that forecast, and a
+covariate without one is held at its last reading before the issue time,
+with its indicator (v2.62.0); before, it was read from the rows being
+forecast. The issue times are one list per fold for every backend
+(`runner.horizon_origin_positions`, v2.62.0): the fold's rows whose whole
+horizon lies inside the history. Before, each kind of backend thinned its
+own rows, the two lists shared few times, and the evaluation, which scores
+shared times only, dropped most forecasts (117 to 46 at 60 days of history
+for one tabular backend next to the always-added reference).
+`benchmark.horizon` scores the forecasts with CRPS, RMSE, level bias and
 the remaining-in-day total error, alongside five reference forecasts. A
 point forecast's distribution is the forecast plus its own earlier
-out-of-sample signed errors grouped by forecast size — the same
-construction as the published asymmetric interval.
+out-of-sample signed errors grouped by forecast size and scaled by the
+usual error size at their lead, in six-hour lead groups (v2.62.0) — the
+construction of the published asymmetric interval, which scales by each
+step's own lead because the forecast log is dense enough for it.
 
 **When it selects.** `selects_on_published_forecast` is true when
 `production_metric` is `crps`, or when it is left unset on a non-negative
@@ -159,7 +181,11 @@ crps`) it is a check on the forecast's level over the rest of the day. An
 issue time is scored only when every slot to midnight is inside the
 horizon and measured.
 
-**Evidence.** Scores over fewer than 14 days are flagged. Model
+**Evidence.** Scores over fewer than 14 days are flagged. The days are
+those of target that a scored forecast covers, each counted once
+(v2.62.0); the span from the first scored forecast to the last, which was
+reported before, also counted the days between sparse issue times and
+could pass the 14-day mark on three days of scored target. Model
 differences on this class of target are a few percent of the score and
 daily totals vary by a third from day to day, so a different model topping
 the table is not by itself a reason to switch.
@@ -169,10 +195,18 @@ publishes forecasts by promoting it, which pins `production_model`; a
 later benchmark only informs that decision. When a production model is
 set and was scored, `horizon.compare_with_production` compares the
 table's winner with it on the issue times both were scored on, using
-`horizon.paired_difference` — the per-origin CRPS difference with a
-day-block bootstrap, because issue times on the same day share their
-targets. The Results tab states the difference and whether it is
-consistent (95 % interval excludes zero) or within the day-to-day
+`horizon.paired_difference` on the per-origin CRPS difference. Since
+v2.62.0 the verdict rests on issue days whose forecasts share no target
+(`independent_issue_days`: every second day at a one-day horizon), by a
+sign-flip randomisation test on the mean difference of each such day, and
+every other candidate on the table enters the test with the winner
+(max-T), because the winner was picked on these same scores. Fewer than
+six such days give no verdict. The day-block bootstrap used before
+resampled overlapping days as independent and tested the winner as if
+named beforehand; it called equally good models different in 12–51 % of
+simulated benchmarks. The Results tab states the difference and whether
+it is consistent (beyond what equally good models show 19 times in 20),
+too thinly supported to say, or within the day-to-day
 variation. It is never acted on. A first cut used the same comparison as
 a promotion gate that kept the previous winner as "Best" unless beaten by
 at least 1 %; with promotion in the user's hands that only made the

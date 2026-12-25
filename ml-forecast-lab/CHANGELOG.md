@@ -1,5 +1,126 @@
 # Changelog
 
+## 2.62.0
+
+**After updating:** run a benchmark again. This release corrects how
+benchmarks and tuning compare models, so scores and ranks differ from
+earlier runs and the leading model can change. The forecast being published
+changes only if you then promote a different model, or if your production
+model is one of the reference models named below.
+
+### Fixed
+
+**Every model in a benchmark is scored on the same data.**
+
+- Neural-network models and the Seasonal Naive reference were scored on only
+  the first part of each test period, tree models on all of it, and the two
+  were ranked together.
+- This affected every benchmark, most of all with about two weeks of history
+  or a forecast two days long.
+- All models are now scored on every reading of each test period, and MASE
+  uses one yardstick for all of them.
+- With about two weeks of history a neural network could also be scored
+  without having been trained. It is now trained on the readings there are.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-benchmark-and-tuning.md)
+
+**"vs Seasonal Naive" compares with the same time yesterday at every interval.**
+
+- The reference looked back 48 steps whatever the interval: 12 hours at 15
+  minutes, two days at hourly. It also repeated each reading one interval
+  early.
+- Every benchmark shows this figure. At 30 minutes with a month of history
+  the change is small.
+- The reference is now the reading exactly one day earlier. It is harder to
+  beat, so expect the figure to be lower for most sensors.
+- A seasonal period you set for a model on the Models page is kept. The
+  default there is now 0, which means one day.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-benchmark-and-tuning.md)
+
+**`arima`, `ets` and `theta` forecast from real readings.**
+
+- They were fitted on a day of readings followed by a day of zeros, so they
+  forecast near or below zero and ranked far too low.
+- This affected experiments with any of the three enabled.
+- They now read measured history only. If one of them is your production
+  model, it retrains by itself once after updating.
+- At intervals shorter than 15 minutes they no longer fit a daily pattern,
+  which would take hours per benchmark.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-benchmark-and-tuning.md)
+
+**`chronos_bolt` and `ttm` are given an unbroken history.**
+
+- These pretrained models read about ten days of history. They were given
+  the last day joined to an older stretch saved at the last retrain, with up
+  to a day missing in between, so most of it sat at the wrong time of day.
+- `seasonal_naive` and `daily_profile` did the same when their period was
+  longer than a day.
+- They now get the readings directly before each forecast. Their forecasts
+  change from the first one after updating.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-benchmark-and-tuning.md)
+
+**Tree models are scored with what they know when they forecast.**
+
+- For a covariate with `role: lagged`, a benchmark let `lightgbm`, `xgboost`
+  and `catboost` see its reading for the very time being forecast. A live
+  forecast only has its last reading, so they scored better than they
+  forecast.
+- This affected experiments with a lagged covariate that moves with the
+  sensor, such as a device's own meter. Expect tree models to rank lower
+  there.
+- The benchmark, tuning and the covariate analysis now give them the last
+  reading only.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-benchmark-and-tuning.md)
+
+**Tree models are benchmarked with the readings from the days before.**
+
+- At the start of each test and training period, "the same time yesterday"
+  and the rolling averages were zero for a day or two, although those
+  readings had been measured.
+- This affected `lightgbm`, `xgboost` and `catboost` in every benchmark and
+  tuning run, most of all with about two weeks of history.
+- They now get the real values, as they do when they forecast, and usually
+  score better.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-benchmark-and-tuning.md)
+
+**Tuning offers the settings its search found, and checks them on data it has not used.**
+
+- Tuning searched on one score and then offered a trial picked on three
+  others. On sensors with bursts of demand the settings offered were worse
+  than the defaults.
+- For neural-network models the trials also trained a differently shaped
+  model from the one that is retrained and published.
+- The trial with the best search score is now the one offered. The Tuning
+  tab names the score and shows it for every trial and for the defaults.
+- "Default vs Tuned" now uses the most recent 20% of the history, which the
+  search does not see. With too little history it is labelled in-sample.
+- If you applied tuned settings before this update, run tuning again.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-benchmark-and-tuning.md)
+
+**"Consistently better than your production model" is said only when the benchmark supports it.**
+
+- Under the published-forecast table the Results tab called the top model
+  consistently better than the production model too readily: about one time
+  in five for two equally good models, and more often with many models
+  enabled.
+- It now judges only days whose forecasts do not overlap, and allows for the
+  top model being the best of many.
+- With about two weeks of history there are too few such days, and the tab
+  says so instead of giving a verdict.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-benchmark-and-tuning.md)
+
+**The published-forecast table scores all of its forecasts and reports the days it really covers.**
+
+- With more than a month of history the table used under half of the
+  forecasts it had made, and "days scored" counted days in between that no
+  forecast covered.
+- This is the table that picks the winner for sensors that cannot go
+  negative.
+- Every model now forecasts from the same times. "Days scored" counts only
+  covered days, so the "fewer than 14 days" caution appears more often.
+- The scores also allow for a forecast being less certain further ahead, as
+  the band has since 2.60.0.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-benchmark-and-tuning.md)
+
 ## 2.60.0
 
 ### Fixed

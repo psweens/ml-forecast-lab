@@ -31,6 +31,47 @@ HORIZON_ORIGIN_STRIDE = 7
 HORIZON_MAX_ORIGINS_PER_FOLD = 24
 
 
+def _with_horizon_tail(frame, label_mask, n_rows, interval_minutes):
+    """``frame`` with ``n_rows`` further grid rows after its last one, all
+    NaN, and ``label_mask`` extended with False for them.
+
+    v2.62.0: gives the last test rows of a fold the future-block positions
+    their extended windows need. Returns the inputs unchanged when there is
+    nothing to add or the frame has no DatetimeIndex.
+    """
+    if n_rows <= 0 or not isinstance(frame.index, pd.DatetimeIndex) or len(frame) == 0:
+        return frame, label_mask
+    step = pd.Timedelta(minutes=max(1, int(interval_minutes)))
+    tail = pd.date_range(frame.index[-1] + step, periods=n_rows, freq=step)
+    extended = frame.reindex(frame.index.append(tail))
+    mask = np.concatenate([
+        np.asarray(label_mask, dtype=bool), np.zeros(n_rows, dtype=bool),
+    ])
+    return extended, mask
+
+
+def horizon_origin_positions(test_positions, horizon, n_grid):
+    """Grid positions the published-forecast evaluation issues forecasts
+    from in one test fold: the fold's rows whose whole horizon lies inside
+    the history, every ``HORIZON_ORIGIN_STRIDE``-th, thinned evenly to at
+    most ``HORIZON_MAX_ORIGINS_PER_FOLD``.
+
+    v2.62.0: one list for every backend. Tabular and sequence backends used
+    to thin their own row lists (the fold's rows, and the windows that fit
+    inside the fold), so the two lists had few positions in common and the
+    evaluation, which scores only shared issue times, discarded most of
+    the forecasts.
+    """
+    pos = np.asarray(test_positions, dtype=int)
+    pos = pos[(pos >= 1) & (pos + int(horizon) <= int(n_grid))]
+    pos = pos[::HORIZON_ORIGIN_STRIDE]
+    if len(pos) > HORIZON_MAX_ORIGINS_PER_FOLD:
+        pos = pos[np.linspace(
+            0, len(pos) - 1, HORIZON_MAX_ORIGINS_PER_FOLD,
+        ).round().astype(int)]
+    return pos
+
+
 @dataclass
 class ModelResult:
     """
@@ -212,6 +253,7 @@ class BenchmarkRunner:
         experiment_cfg: Dict[str, Any],
         feature_builder: Callable,
         metric_registry: Optional[MetricRegistry] = None,
+        held_covariates: Optional[Dict[str, Optional[str]]] = None,
     ) -> None:
         """
         Initialise the benchmark runner.
@@ -230,6 +272,14 @@ class BenchmarkRunner:
             Purpose is 'train' or 'test'.
         metric_registry : MetricRegistry, optional
             Registry of evaluation metrics. If None, uses global registry.
+        held_covariates : dict, optional
+            ``{covariate column: its indicator column, or None}`` for the
+            covariates the published forecast has no future value for.
+            v2.62.0: a tabular backend is scored with these as that
+            forecast carries them — the last reading before the issue
+            time, at every step — instead of their reading from the
+            interval being predicted. Training rows are not changed.
+            Empty or None scores every covariate from its own row.
 
         Raises
         ------
@@ -245,6 +295,7 @@ class BenchmarkRunner:
         self.experiment_cfg = experiment_cfg
         self.feature_builder = feature_builder
         self.metric_registry = metric_registry or get_metric_registry()
+        self.held_covariates = dict(held_covariates or {})
 
         self.cv_strategy = experiment_cfg.get('cv_strategy', 'walk_forward')
         self.cv_folds = experiment_cfg.get('cv_folds', 5)
@@ -398,6 +449,15 @@ class BenchmarkRunner:
             True where the window frame's label was measured. Training
             windows require every horizon label measured; evaluation
             windows only the h=1 label they are scored on.
+        precomputed_sequences : dict, optional
+            Fold index -> that fold's training windows, shared between
+            calls that use the same frame, folds and window inputs (the
+            trials of one tuning study). v2.62.0: a fold the dict does not
+            hold is built here, exactly as without the dict, and stored in
+            it, so every later call trains on the windows the first one
+            built. The caller starts with an empty dict and never builds
+            windows itself: a second builder is how tuning came to train
+            past-only windows while this method trained extended ones.
         model : ForecastModel
             Model instance with fit and predict methods.
         fold_indices : list[tuple[np.ndarray, np.ndarray]]
@@ -426,6 +486,16 @@ class BenchmarkRunner:
                     )
                 if _user_cb is not None:
                     _user_cb(**cb_data)
+
+        # v2.62.0: the target on the grid the windows are cut from, for
+        # backends that read history from before their window
+        # (``history_before_window``). The values come from before each
+        # window's first row, so a test window never sees its own labels.
+        grid_history = None
+        if window_frame is not None and 'target' in window_frame.columns:
+            grid_history = window_frame['target']
+        elif isinstance(df.index, pd.DatetimeIndex) and 'target' in df.columns:
+            grid_history = df['target']
 
         for fold_idx, (train_idx, test_idx) in enumerate(fold_indices):
             if cancel_event is not None and cancel_event.is_set():
@@ -463,8 +533,20 @@ class BenchmarkRunner:
                 X_train = self.feature_builder(
                     df_train, self.experiment_cfg, purpose='train'
                 )
+                # v2.62.0: a test row is what a forecast issued one step
+                # before it is fed. A covariate with no forecast is then
+                # known up to the previous row only; the model was fitted
+                # on its same-row reading, which training keeps.
+                df_test_issue = df_test
+                if self.held_covariates:
+                    from ml_forecast_lab.features import (
+                        hold_covariates_at_last_reading,
+                    )
+                    df_test_issue = hold_covariates_at_last_reading(
+                        df, self.held_covariates, rows=test_idx,
+                    )
                 X_test = self.feature_builder(
-                    df_test, self.experiment_cfg, purpose='test'
+                    df_test_issue, self.experiment_cfg, purpose='test'
                 )
             except Exception as e:
                 logger.error(
@@ -487,6 +569,14 @@ class BenchmarkRunner:
             # Get feature names from dataframe columns
             feat_names = [c for c in df_train.columns if c != 'target']
 
+            # v2.62.0: the fold's measured training labels, kept before a
+            # sequence backend replaces y_train with its windows' labels.
+            # mase and seasonal_mase divide by the naive error over these,
+            # so the scale belongs to the fold and not to the input path
+            # (a sequence backend's windows start window_size rows in and
+            # stop future_periods rows short).
+            y_train_fold = np.asarray(y_train, dtype=float)
+
             # Generate time-decay sample weights (exponential recency weighting)
             n_train_samples = len(y_train)
             # Fallback matches the ExperimentCfg default (0.0 = disabled);
@@ -503,10 +593,10 @@ class BenchmarkRunner:
                 sample_weights = None  # Equal weighting when disabled
 
             # Generate sliding window sequence data for neural models.
-            # When `precomputed_sequences` is provided (e.g. from tuning,
-            # where the fold split is identical across all trials), skip
-            # the expensive create_sliding_windows call and reuse the
-            # pre-built arrays directly.
+            # When `precomputed_sequences` is provided (tuning, where the
+            # fold split is identical across all trials), the fold's
+            # windows are built once, by the first call, and reused: every
+            # later call skips the expensive create_sliding_windows call.
             sequence_kwargs = {}
             horizon_steps = None
             window_size = None
@@ -515,15 +605,29 @@ class BenchmarkRunner:
                 pc = precomputed_sequences or {}
                 pc_fold = pc.get(fold_idx)
                 if pc_fold:
-                    # Reuse pre-computed sliding windows
+                    # Reuse the windows an earlier call built for this
+                    # fold. v2.62.0: fit() gets what that call's fit() got,
+                    # the extended-window flags and the per-window recency
+                    # weights included.
                     sequence_kwargs['sequence_data'] = pc_fold['seq_X']
                     sequence_kwargs['channel_names'] = pc_fold.get('channel_names', [])
+                    if pc_fold.get('extended_window'):
+                        sequence_kwargs['extended_window'] = True
+                        sequence_kwargs['past_window_size'] = pc_fold.get('window_size')
                     if pc_fold.get('window_step_index') is not None:
                         sequence_kwargs['window_step_index'] = pc_fold['window_step_index']
                     y_train = pc_fold['seq_y']
                     X_train = X_train[-len(y_train):]
                     if sample_weights is not None:
-                        sample_weights = sample_weights[-len(y_train):]
+                        if pc_fold.get('kept') is not None:
+                            _n_flat = len(sample_weights)
+                            _pos = np.clip(
+                                _n_flat - pc_fold['n_windows'] + pc_fold['kept'],
+                                0, _n_flat - 1,
+                            )
+                            sample_weights = sample_weights[_pos]
+                        else:
+                            sample_weights = sample_weights[-len(y_train):]
                     window_size = pc_fold.get('window_size')
                     neural_cov_cols = pc_fold.get('neural_cov_cols', [])
                     horizon_steps = pc_fold.get('horizon_steps')
@@ -662,6 +766,25 @@ class BenchmarkRunner:
                                         sample_weights = sample_weights[_pos]
                                     else:
                                         sample_weights = sample_weights[-len(seq_y):]
+                                if precomputed_sequences is not None:
+                                    # v2.62.0: keep what was built for the
+                                    # later calls of the same study (see
+                                    # the reuse branch above). ``kept`` and
+                                    # ``n_windows`` place each window's
+                                    # recency weight as the lines above do.
+                                    precomputed_sequences[fold_idx] = {
+                                        'seq_X': seq_X, 'seq_y': seq_y,
+                                        'channel_names': channel_names,
+                                        'window_size': window_size,
+                                        'neural_cov_cols': neural_cov_cols,
+                                        'horizon_steps': horizon_steps,
+                                        'extended_window': True,
+                                        'window_step_index': _steps,
+                                        'kept': _kept,
+                                        'n_windows': len(df_train_raw) - window_size - (
+                                            max(horizon_steps) if horizon_steps else 0
+                                        ) + (1 if horizon_steps else 0),
+                                    }
                                 logger.debug(
                                     f'Sliding windows for {model.name}: '
                                     f'{seq_X.shape[1]} steps × {seq_X.shape[2]} channels, '
@@ -710,6 +833,7 @@ class BenchmarkRunner:
                     yp = predict_sequence_with_context(
                         model, sequence_kwargs['sequence_data'],
                         sequence_kwargs.get('window_step_index'),
+                        history=grid_history,
                     )
                     if yp.ndim == 2:
                         y_pred_train = yp[:, 0]
@@ -767,6 +891,28 @@ class BenchmarkRunner:
                             test_label_mask = window_label_mask.iloc[
                                 _start_pos:_end_pos + 1
                             ].to_numpy()
+                            if future_features_df is not None and horizon_steps:
+                                # v2.62.0: an extended window needs a row
+                                # for every step of its horizon, so without
+                                # the grid rows after the fold its last
+                                # future_periods - 1 test rows had no
+                                # window: a sequence backend was scored on
+                                # the head of each fold and a tabular
+                                # backend on all of it, and the two were
+                                # ranked together. The rows appended here
+                                # occupy future-block positions only (their
+                                # known-future features come from
+                                # future_features_df by timestamp); they
+                                # are never a window's past block nor its
+                                # h=1 label, so their values are not read.
+                                df_combined_test, test_label_mask = (
+                                    _with_horizon_tail(
+                                        df_combined_test, test_label_mask,
+                                        max(horizon_steps) - 1,
+                                        int(self.experiment_cfg.get(
+                                            'interval_minutes', 30)),
+                                    )
+                                )
                         else:
                             n_bridge = min(window_size, test_start)
                             bridge_idx = np.concatenate([
@@ -801,13 +947,15 @@ class BenchmarkRunner:
                             # model was trained on windows of
                             # window_size + future_periods steps, so
                             # test windows must have the same shape.
-                            # Dense horizons shrink coverage by
-                            # (future_periods − 1) rows at the fold
-                            # tail; predictions align with the HEAD of
-                            # the test fold (window i's h=1 label is
-                            # test row i), so y_test / timestamps are
-                            # head-trimmed — a tail trim here would
-                            # shift every pair by future_periods − 1.
+                            # On the window-frame path the fold was
+                            # given its horizon tail above and window i's
+                            # h=1 label is test row i for every row. On
+                            # the legacy path (no window frame) dense
+                            # horizons still shrink coverage by
+                            # (future_periods − 1) rows at the fold tail
+                            # and y_test / timestamps are head-trimmed —
+                            # a tail trim would shift every pair by
+                            # future_periods − 1.
                             if test_label_mask is not None:
                                 seq_X_test, _, _, _kept_t = (
                                     create_sliding_windows(
@@ -841,6 +989,7 @@ class BenchmarkRunner:
                                     _kept_t if _kept_t is not None
                                     else np.arange(len(seq_X_test)),
                                 ),
+                                history=grid_history,
                             )
                             if y_pred_full.ndim == 2:
                                 y_pred = y_pred_full[:, 0]
@@ -891,6 +1040,7 @@ class BenchmarkRunner:
                                     _kept_t if _kept_t is not None
                                     else np.arange(len(seq_X_test)),
                                 ),
+                                history=grid_history,
                             )
                             # Reduce to h=1 (1D) so the metric path treats this
                             # like every other model — same shape as tree models.
@@ -947,7 +1097,7 @@ class BenchmarkRunner:
             # Defensively flatten any leftover singleton 2D arrays
             yt_metric = y_test.ravel() if y_test.ndim == 2 and y_test.shape[1] == 1 else y_test
             yp_metric = y_pred.ravel() if y_pred.ndim == 2 and y_pred.shape[1] == 1 else y_pred
-            yt_train_metric = y_train if y_train.ndim == 1 else y_train[:, 0]
+            yt_train_metric = y_train_fold
 
             # Invert log-transform before scoring so leaderboard numbers are
             # in the sensor's own units, not log(y+1). The model continues to
@@ -1161,9 +1311,11 @@ class BenchmarkRunner:
         A sequence backend already produced them: each row of its output
         is the forecast for the ``future_periods`` steps from that row's
         first target. A tabular backend is run the way production runs it,
-        recursively, from issue times spread through the fold, with the
-        frame's measured covariates as the known-future inputs (the same
-        "perfect covariate" basis as the one-step score).
+        recursively, from issue times spread through the fold. A covariate
+        with a forecast takes the frame's measured values as that forecast
+        (the "perfect covariate" basis); one in ``held_covariates`` has
+        none and is held at its last reading before each issue time, with
+        its indicator (v2.62.0).
 
         Returns ``(first target timestamps, forecasts)`` in the frame's
         own space (log space under ``log_transform``), or None.
@@ -1180,31 +1332,28 @@ class BenchmarkRunner:
         interval = max(1, int(self.experiment_cfg.get('interval_minutes', 30)))
         n = len(target)
 
+        # v2.62.0: the fold's issue times, the same for every backend.
+        pos = horizon_origin_positions(
+            target.index.get_indexer(df.index[test_idx]), horizon, n,
+        )
+        if len(pos) == 0:
+            return None
+
         if seq_full is not None and seq_first_ts is not None:
             full = np.asarray(seq_full, dtype=float)
             if full.ndim != 2 or full.shape[1] < horizon:
                 return None
-            ts = pd.DatetimeIndex(seq_first_ts)
-            keep = np.arange(0, len(ts), HORIZON_ORIGIN_STRIDE)
-            if len(keep) > HORIZON_MAX_ORIGINS_PER_FOLD:
-                keep = keep[np.linspace(
-                    0, len(keep) - 1, HORIZON_MAX_ORIGINS_PER_FOLD,
-                ).round().astype(int)]
-            return ts[keep], full[keep, :horizon]
+            # A window dropped for an unmeasured h=1 label has no row; that
+            # issue time is then missing for this backend only.
+            row = pd.DatetimeIndex(seq_first_ts).get_indexer(target.index[pos])
+            pos, row = pos[row >= 0], row[row >= 0]
+            if len(pos) == 0:
+                return None
+            return target.index[pos], full[row, :horizon]
 
         if getattr(model, 'is_neural', False):
             return None
 
-        test_ts = df.index[test_idx]
-        pos = target.index.get_indexer(test_ts)
-        pos = pos[(pos >= 1) & (pos + horizon <= n)]
-        pos = pos[::HORIZON_ORIGIN_STRIDE]
-        if len(pos) == 0:
-            return None
-        if len(pos) > HORIZON_MAX_ORIGINS_PER_FOLD:
-            pos = pos[np.linspace(
-                0, len(pos) - 1, HORIZON_MAX_ORIGINS_PER_FOLD,
-            ).round().astype(int)]
         exo_cols = [
             c for c in feat_names
             if c not in ENGINEERED_TEMPORAL_COLUMNS
@@ -1214,12 +1363,30 @@ class BenchmarkRunner:
             df[exo_cols].reindex(target.index).ffill().fillna(0.0)
             if exo_cols else None
         )
+        # v2.62.0: columns the published forecast cannot know past the
+        # issue time. Row p - 1 is the last row of the history handed to
+        # the forecast below; the ffill above makes it the last supervised
+        # row when that grid slot has no label.
+        carried = []
+        if exogenous is not None:
+            for c, flag in self.held_covariates.items():
+                if c in exogenous.columns:
+                    carried.append(c)
+                    if flag is not None and flag in exogenous.columns:
+                        carried.append(flag)
+        carried_values = (
+            exogenous[carried].to_numpy(dtype=float) if carried else None
+        )
         out = np.empty((len(pos), horizon))
         for i, p in enumerate(pos):
             fc = recursive_tree_forecast(
                 model.predict, feat_names, target.iloc[:p], horizon, interval,
                 country=self.experiment_cfg.get('country') or None,
                 exogenous=exogenous,
+                held=(
+                    dict(zip(carried, carried_values[p - 1]))
+                    if carried else None
+                ),
             )
             out[i] = fc.to_numpy()
         return target.index[pos], out

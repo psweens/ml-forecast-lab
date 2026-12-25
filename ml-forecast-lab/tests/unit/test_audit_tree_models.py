@@ -15,15 +15,16 @@ hold, and the marker is then removed.
    (0.001) and the L1 penalty (0.5, XGBoost too) are in target units, so a
    sensor with small readings (water in m³ per half hour) is published as a
    constant.
-3. **Cross-validation forgets the history before each fold.** The daily lags
-   and rolling statistics of a test fold are recomputed from the fold's own
-   rows, and what cannot be computed there becomes 0.0, although every one of
-   those readings had been measured when the forecast would have been issued.
-4. **The benchmark reads ahead in ``role: lagged`` covariates.** Such a
-   covariate has no forecast: when the app publishes, its last reading is
-   held over the horizon. The benchmark feeds tree backends its measured
-   value for the very interval being predicted, one step ahead and at every
-   step of the horizon.
+3. **Cross-validation forgets the history before each fold** (fixed in
+   v2.62.0). The daily lags and rolling statistics of a test fold were
+   recomputed from the fold's own rows, and what could not be computed there
+   became 0.0, although every one of those readings had been measured when
+   the forecast would have been issued.
+4. **The benchmark reads ahead in ``role: lagged`` covariates** (fixed in
+   v2.62.0). Such a covariate has no forecast: when the app publishes, its
+   last reading is held over the horizon. The benchmark fed tree backends
+   its measured value for the very interval being predicted, one step ahead
+   and at every step of the horizon.
 """
 from __future__ import annotations
 
@@ -391,10 +392,6 @@ class TestFoldsKeepTheHistoryBeforeThem:
             day_to_day=float(temp.diff(STEPS_PER_DAY).abs().mean()),
         )
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "The daily lag is 0.0 for the first day of every test fold, so a "
-        "tree backend is scored on inputs it never gets when it publishes."
-    ))
     def test_repeating_yesterday_scores_the_day_to_day_change(self, run):
         mae = _one_step_mae(run.result, "same_time_yesterday")
         limit = 1.5 * run.day_to_day
@@ -410,10 +407,6 @@ class TestFoldsKeepTheHistoryBeforeThem:
         limit = 1.5 * run.day_to_day
         assert mae < limit
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "Daily lags and rolling statistics that reach back before a test "
-        "fold are fed to tree backends as 0.0 instead of the measured value."
-    ))
     def test_lags_and_rolling_levels_are_values_the_sensor_had(self, run):
         """A lag is a past reading, and a rolling mean or maximum lies
         between past readings, so neither can leave the sensor's range."""
@@ -496,17 +489,9 @@ class TestLaggedCovariatesAreHistoryOnly:
             f"can predict (a constant scores {constant:.3f})"
         )
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "The one-step score of a tree backend uses a lagged covariate's "
-        "reading from the interval being predicted."
-    ))
     def test_one_step_score_does_not_use_the_interval_being_predicted(self, lagged):
         self._check_one_step(lagged)
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "The published-forecast score of a tree backend uses a lagged "
-        "covariate's readings from after the forecast was issued."
-    ))
     def test_horizon_score_does_not_use_readings_after_the_issue_time(self, lagged):
         self._check_horizon(lagged)
 

@@ -255,7 +255,14 @@ class BenchmarkResult(BaseModel):
     selection_metric: Optional[str] = None
     # The top of the published-forecast table against the promoted
     # production model (benchmark.horizon.compare_with_production): top,
-    # production, same, improvement, n_days, verdict. Informational.
+    # production, same, improvement, n_days, n_blocks, min_blocks,
+    # n_candidates, verdict. Informational.
+    # v2.62.0: verdict is 'better' / 'worse' only when the difference
+    # exceeds what the best of n_candidates equally good models shows by
+    # chance, judged on the n_blocks issue days whose forecasts share no
+    # target; 'insufficient' when there are fewer than min_blocks of them.
+    # A stored result without n_blocks predates that and its verdict is
+    # not shown as a finding.
     production_comparison: Optional[Dict[str, Any]] = None
 
 
@@ -355,6 +362,10 @@ class TuningTrialResult(BaseModel):
     mae: float
     rmse: float
     mase: float
+    # v2.62.0: the value the search minimised for this trial, on the score
+    # named by TuningResult.objective_*. None when the trial could not be
+    # scored; such a trial is never applied.
+    objective: Optional[float] = None
     duration_seconds: float = 0.0
     status: str = "completed"  # completed, pruned, failed
 
@@ -369,11 +380,34 @@ class TuningResult(BaseModel):
     n_trials: int = 30
     completed_trials: int = 0
     trials: List[TuningTrialResult] = []
+    # v2.62.0: the applied trial (best_trial_id / best_params) is the one
+    # with the lowest ``objective`` of the study, and best_score is that
+    # value. It used to be the trial with the best average rank on one-step
+    # MAE, RMSE and MASE, with best_score overwritten by a holdout MAE.
     best_trial_id: Optional[int] = None
     best_params: Optional[Dict[str, Any]] = None
     best_score: Optional[float] = None
+    # The score the search minimised: ``objective_basis`` is
+    # 'published_forecast' (CRPS of the whole forecast, as the leaderboard
+    # selects) or 'one_step' (``objective_metric`` on the next interval);
+    # ``objective_label`` names it for display. ``objective_fallback`` is
+    # True when selection is made on the published forecast but the history
+    # was too short to score one, so the search used the one-step metric.
+    objective_metric: Optional[str] = None
+    objective_basis: Optional[str] = None
+    objective_label: Optional[str] = None
+    objective_fallback: bool = False
+    # The default parameters on the same rows and the same score.
+    default_objective: Optional[float] = None
     error_message: Optional[str] = None
-    # Holdout comparison: default vs tuned predictions
+    # Default-versus-tuned comparison, one step ahead, on the last 20 % of
+    # the rows. v2.62.0: ``comparison_scope`` says what those rows are —
+    # 'held_out' (kept out of the search: every trial was trained and
+    # scored on rows up to ``search_end``) or 'in_sample' (the history was
+    # too short to hold rows back, so the search used them too and the
+    # improvement is not an out-of-sample result).
+    comparison_scope: Optional[str] = None
+    search_end: Optional[str] = None
     holdout_timestamps: Optional[List[str]] = None
     holdout_actuals: Optional[List[Optional[float]]] = None
     holdout_default: Optional[List[Optional[float]]] = None  # predictions with default params
@@ -1122,7 +1156,10 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
         # `seasonal_period` is marked non-tunable on the classical backends:
         # it's a data-cadence property (set once based on sampling rate, e.g.
         # 48 for half-hourly daily, 168 for hourly weekly), not a hyperparameter
-        # to search over. The auto-models (ARIMA/ETS/Theta) auto-select all
+        # to search over. v2.62.0: left at 0 it is one day in steps of the
+        # experiment's interval (``_apply_seasonal_period``); the save
+        # handler stores only values that differ from the default, so 0 is
+        # never written. The auto-models (ARIMA/ETS/Theta) auto-select all
         # remaining hyperparameters internally — there is genuinely nothing for
         # Optuna to tune on these backends. Tuning is blocked at the API layer
         # for any model whose schema has zero tunable params, so users get a
@@ -1132,7 +1169,7 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
         # remaining knobs are checkpoint-selection properties, not search
         # dimensions.
         "seasonal_naive": {
-            "seasonal_period": {"type": "int", "default": 48, "label": "Seasonal period (steps)", "min": 1, "max": 1440, "tunable": False},
+            "seasonal_period": {"type": "int", "default": 0, "label": "Seasonal period (steps; 0 = one day)", "min": 0, "max": 1440, "tunable": False},
         },
         "seasonal_profile": {
             "split_weekend": {"type": "bool", "default": True, "label": "Separate weekday and weekend profiles", "tunable": False},
@@ -1140,24 +1177,23 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
         # Same non-tunable treatment as the other baselines: these are
         # properties of the data (how long a day is, how far back "recent"
         # reaches), not search dimensions. Without this entry the Models page
-        # renders "No configurable parameters" and seasonal_period is stuck at
-        # its 48-step default — a full day only on a 30-minute experiment.
+        # renders "No configurable parameters".
         "daily_profile": {
-            "seasonal_period": {"type": "int", "default": 48, "label": "Seasonal period (steps)", "min": 1, "max": 1440, "tunable": False},
+            "seasonal_period": {"type": "int", "default": 0, "label": "Seasonal period (steps; 0 = one day)", "min": 0, "max": 1440, "tunable": False},
             "level_days": {"type": "int", "default": 7, "label": "Days in the level estimate", "min": 1, "max": 60, "tunable": False},
             "level_half_life_days": {"type": "float", "default": 3.0, "label": "Level half-life (days)", "min": 0.1, "max": 30.0, "tunable": False},
             "scale_clip": {"type": "float", "default": 4.0, "label": "Max level rescale", "min": 1.0, "max": 10.0, "tunable": False},
         },
         "arima": {
-            "seasonal_period": {"type": "int", "default": 48, "label": "Seasonal period (steps)", "min": 1, "max": 1440, "tunable": False},
+            "seasonal_period": {"type": "int", "default": 0, "label": "Seasonal period (steps; 0 = one day)", "min": 0, "max": 1440, "tunable": False},
             "train_history": {"type": "int", "default": 1024, "label": "Max train history", "min": 64, "max": 8192, "tunable": False},
         },
         "ets": {
-            "seasonal_period": {"type": "int", "default": 48, "label": "Seasonal period (steps)", "min": 1, "max": 1440, "tunable": False},
+            "seasonal_period": {"type": "int", "default": 0, "label": "Seasonal period (steps; 0 = one day)", "min": 0, "max": 1440, "tunable": False},
             "train_history": {"type": "int", "default": 1024, "label": "Max train history", "min": 64, "max": 8192, "tunable": False},
         },
         "theta": {
-            "seasonal_period": {"type": "int", "default": 48, "label": "Seasonal period (steps)", "min": 1, "max": 1440, "tunable": False},
+            "seasonal_period": {"type": "int", "default": 0, "label": "Seasonal period (steps; 0 = one day)", "min": 0, "max": 1440, "tunable": False},
             "train_history": {"type": "int", "default": 1024, "label": "Max train history", "min": 64, "max": 8192, "tunable": False},
         },
         "chronos_bolt": {
