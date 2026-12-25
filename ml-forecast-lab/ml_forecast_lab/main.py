@@ -255,6 +255,8 @@ from ml_forecast_lab.features import (  # noqa: E402
     fold_features_with_history,
     hold_covariates_at_last_reading,
     rebuild_fold_features,
+    recency_weights,
+    window_recency_weights,
 )
 
 
@@ -1541,7 +1543,15 @@ def _apply_experiment_neural_params(model, exp_cfg, overrides=None) -> None:
 # Bumped to 4 in v2.58.0: calendar features are read in the configured
 # timezone and sub-hourly experiments gain a slot_of_day column, so a model
 # cached earlier was fitted on a UTC calendar and a different column set.
-CACHE_SCHEMA_VERSION = 4
+# Bumped to 5 in v2.64.0: a non-cumulative target's labels are the time
+# average of the held state (and its lags and window inputs with them),
+# tree backends fit the standardised target, sequence backends divide each
+# covariate channel by no less than its training spread, an energy counter
+# under a power target is subtracted as a rate, and a log_transform model
+# carries the level factor its forecasts are published with. A model
+# cached earlier was fitted on other labels and scales than it would now
+# be fed.
+CACHE_SCHEMA_VERSION = 5
 
 # v2.55.0: version of the rule that turns a cumulative sensor into interval
 # labels (restart detection, the default increment cap) and of the
@@ -1559,6 +1569,99 @@ def _label_rule_current(exp_cfg, meta: dict) -> bool:
     if not (exp_cfg.source_is_cumulative or exp_cfg.load_subtract):
         return True
     return meta.get("label_rule", 1) == LABEL_RULE_VERSION
+
+# v2.64.0: training windows a sequence backend forecasts again after a
+# production fit, to level a log_transform experiment. Evenly spaced over
+# the training period. A backend that refits or runs a large pretrained
+# network per window (classical, foundation) gets the smaller number: each
+# window costs it what a whole forecast does.
+LOG_LEVEL_MAX_WINDOWS = 512
+LOG_LEVEL_MAX_WINDOWS_COSTLY = 48
+
+
+def _fitted_log_level_factor(
+    model, exp_cfg, X, y, weights=None, seq_kwargs=None, seq_y=None,
+    history=None, frame=None, feature_cols=None, held_covariates=None,
+    label=None,
+) -> float:
+    """Level factor of a ``log_transform`` experiment's production model:
+    measured total over forecast total, in the sensor's units, across the
+    rows the model was just fitted on (``preprocessing.log_level_factor``).
+
+    The forecasts are of the kind that is published. A sequence backend
+    forecasts a spread of its training windows again and every horizon
+    counts. A tabular backend issues whole-horizon recursive forecasts
+    from inside ``frame`` (the model-ready training frame), as the
+    benchmark does for each fold (``tabular_log_level_factor``); with too
+    short a frame for that it is read on its fitted values. 1.0 without
+    the transform, and when the forecasts cannot be made (logged): the
+    experiment then publishes as it did before v2.64.0.
+    """
+    if not getattr(exp_cfg, 'log_transform', False):
+        return 1.0
+    from ml_forecast_lab.models.base import predict_sequence_with_context
+    from ml_forecast_lab.preprocessing import (
+        LOG_LEVEL_FACTOR_BOUNDS, log_level_factor,
+    )
+    who = f"{exp_cfg.name}/{label}" if label else exp_cfg.name
+    try:
+        seq_kwargs = seq_kwargs or {}
+        seq_X = seq_kwargs.get('sequence_data')
+        if getattr(model, 'is_neural', False) and seq_X is not None and seq_y is not None:
+            n = len(seq_X)
+            cap = (
+                LOG_LEVEL_MAX_WINDOWS
+                if getattr(model, 'model_family', 'neural') == 'neural'
+                else LOG_LEVEL_MAX_WINDOWS_COSTLY
+            )
+            pick = np.unique(
+                np.linspace(0, n - 1, min(n, cap)).round().astype(int)
+            )
+            steps = seq_kwargs.get('window_step_index')
+            fitted = np.asarray(predict_sequence_with_context(
+                model, seq_X[pick],
+                None if steps is None else np.asarray(steps)[pick],
+                history=history,
+            ))
+            measured = np.asarray(seq_y)[pick]
+            w = seq_kwargs.get('sample_weight')
+            w = None if w is None else np.asarray(w)[pick]
+            if fitted.shape != measured.shape:
+                fitted = fitted.reshape(len(fitted), -1)[:, 0]
+                measured = measured.reshape(len(measured), -1)[:, 0]
+            factor = log_level_factor(measured, fitted, w)
+        else:
+            factor = None
+            if frame is not None and feature_cols is not None:
+                from ml_forecast_lab.benchmark.runner import (
+                    tabular_log_level_factor,
+                )
+                factor = tabular_log_level_factor(
+                    model, frame, list(feature_cols), np.arange(len(frame)),
+                    getattr(exp_cfg, 'future_periods', 48),
+                    exp_cfg.interval_minutes,
+                    country=getattr(exp_cfg, 'country', None) or None,
+                    held_covariates=held_covariates, weights=weights,
+                )
+            if factor is None:
+                factor = log_level_factor(y, model.predict(X), weights)
+    except Exception as e:
+        logger.warning(
+            f"  {who}: no level factor for the log transform "
+            f"({e}); forecasts are published as the model returns them"
+        )
+        return 1.0
+    at_limit = factor in LOG_LEVEL_FACTOR_BOUNDS
+    (logger.warning if at_limit else logger.info)(
+        f"  {who}: log transform level factor {factor:.3f}"
+        + (
+            " (at its limit: the readings scatter too widely for the log "
+            "transform to keep their level; consider turning it off)"
+            if at_limit else ""
+        )
+    )
+    return factor
+
 
 # (config name, module under ml_forecast_lab.models, class) for every backend
 # beyond the four core ones. Registration skips any whose optional
@@ -1669,6 +1772,9 @@ def _cache_meta(cache: dict) -> dict:
         "covariate_fill": dict(cache.get("covariate_fill") or {}),
         "covariate_transforms": dict(cache.get("covariate_transforms") or {}),
         "computed_sources": cache.get("computed_sources"),
+        # v2.64.0: multiplies the forecast of a log_transform experiment
+        # once it is back in the sensor's units (1.0 without the transform).
+        "log_level_factor": float(cache.get("log_level_factor", 1.0)),
         "trained_at": cache["trained_at"].isoformat(),
         "model_version": cache["model_version"],
         "is_neural": is_neural,
@@ -1750,6 +1856,7 @@ def _cache_entry_from_meta(meta: dict, model, exp_cfg) -> dict:
         "covariate_transforms": dict(meta.get("covariate_transforms") or {}),
         # Absent before v2.54.0: forecasts then decide from the live config.
         "computed_sources": meta.get("computed_sources"),
+        "log_level_factor": float(meta.get("log_level_factor", 1.0)),
         "combined": None,  # re-fetched on first forecast
         "exp_cfg": exp_cfg,
         "trained_at": trained_at,
@@ -3180,6 +3287,26 @@ class MLForecastLabApp:
                     sub_series, freq=freq, method=sub_method,
                 )
 
+                # v2.64.0: a counter under a target that is not one. The
+                # counter's rise over an interval is an amount (kWh) and
+                # the target a rate (kW), so the amount is divided by the
+                # interval's length in hours first. Without it only
+                # interval/60 of the load was removed. A ``scale`` set by
+                # the user stands in for the conversion and is applied
+                # alone: it may already hold this factor.
+                rate_note = ""
+                if sub_method == "sum" and not exp_cfg.source_is_cumulative:
+                    if sub_cfg.scale is None:
+                        sub_series = sub_series * (
+                            60.0 / float(exp_cfg.interval_minutes)
+                        )
+                        rate_note = ", use per interval → hourly rate"
+                    else:
+                        rate_note = (
+                            ", scale is set so use per interval is not "
+                            "converted to an hourly rate"
+                        )
+
                 # Pass the full SubtractCfg (as dict) so apply_load_subtract
                 # sees all robustness-relevant fields (scale, on_missing,
                 # max_fraction_*). asdict is cheap and avoids coupling the
@@ -3191,7 +3318,7 @@ class MLForecastLabApp:
                     f"{len(sub_df)} raw → {len(sub_series)} aligned "
                     f"(source={source}, on_missing={sub_cfg.on_missing}"
                     + ("" if complete else ", cached rows only")
-                    + ")"
+                    + f"{rate_note})"
                 )
             except Exception as e:
                 # Non-fatal per-sensor: log and skip. apply_load_subtract will
@@ -4206,6 +4333,12 @@ class MLForecastLabApp:
 
         # --- Resample to regular grid ---
         resample_method = "sum" if exp_cfg.source_is_cumulative else "mean"
+        # v2.64.0: the accuracy grid of this sensor applies the same limit
+        # to a silence as the label built here.
+        if self.history_db and table_name:
+            self.history_db.set_actuals_gap_limit(
+                table_name, exp_cfg.gap_max_minutes,
+            )
         series = resample_to_grid(
             series, freq=freq, method=resample_method,
             gap_handling=exp_cfg.gap_handling,
@@ -6092,6 +6225,14 @@ class MLForecastLabApp:
                     hold_seq_kwargs = {}
                     _y_train_h = y_train_hold
                     _X_train_h = X_train_hold
+                    # v2.64.0: the chart's model is fitted as the ranked
+                    # and the published ones are (None when the setting
+                    # is 0).
+                    _w_train_h = recency_weights(
+                        len(y_train_hold),
+                        getattr(exp_cfg, 'recency_half_life_days', 0.0),
+                        exp_cfg.interval_minutes,
+                    )
                     _y_holdout = y_holdout
                     _holdout_ts = holdout_timestamps
 
@@ -6178,6 +6319,12 @@ class MLForecastLabApp:
                                 )
                                 _y_train_h = seq_y
                                 _X_train_h = X_train_hold[-len(seq_y):]
+                                # v2.64.0: one weight per window.
+                                _w_train_h = window_recency_weights(
+                                    _w_train_h, len(seq_y), kept=_kept_h,
+                                    n_all=len(win_train_h) - window_size
+                                    - max(horizon_steps) + 1,
+                                )
                                 neural_ok = True
                                 if future_cov_train:
                                     logger.info(
@@ -6198,7 +6345,30 @@ class MLForecastLabApp:
                     elif m.is_neural:
                         logger.warning(f"  Holdout {m_name}: falling back to flat features (no sliding windows)")
 
-                    m.fit(_X_train_h, _y_train_h, feature_names=feature_cols, **hold_seq_kwargs)
+                    m.fit(
+                        _X_train_h, _y_train_h, feature_names=feature_cols,
+                        sample_weight=_w_train_h, **hold_seq_kwargs,
+                    )
+                    # v2.64.0: the chart shows the values this model would
+                    # publish, so a log_transform line carries its level
+                    # factor (1.0 without the transform).
+                    _seq_fit_h = bool(m.is_neural and neural_ok)
+                    _wf_level_h = missing_report.get("window_frame")
+                    _level_h = _fitted_log_level_factor(
+                        m, exp_cfg, X_train_hold, y_train_hold,
+                        None if _seq_fit_h else _w_train_h,
+                        seq_kwargs=(
+                            {**hold_seq_kwargs, 'sample_weight': _w_train_h}
+                            if _seq_fit_h else None
+                        ),
+                        seq_y=_y_train_h if _seq_fit_h else None,
+                        history=(
+                            _wf_level_h['target']
+                            if _wf_level_h is not None else None
+                        ),
+                        frame=train_part, feature_cols=feature_cols,
+                        held_covariates=held_covariates, label=m_name,
+                    )
 
                     if m.is_neural and neural_ok:
                         # Bridge fold boundary: prepend train tail for holdout context
@@ -6323,6 +6493,7 @@ class MLForecastLabApp:
                             np.expm1(_y_holdout_display), 0.0,
                         )
                         y_p_display = np.maximum(np.expm1(y_p_display), 0.0)
+                        y_p_display = y_p_display * float(_level_h)
                         # Cap a diverged prediction so one blown-up point
                         # doesn't wreck the holdout chart / metrics. Reference
                         # is the holdout actuals' max (already display space).
@@ -6541,6 +6712,11 @@ class MLForecastLabApp:
         # Use dense horizons (1..future_periods) so the multi-head output
         # covers every forecast step directly — no interpolation needed.
         seq_kwargs = {}
+        # v2.64.0: the benchmark's recency weights (None when off).
+        _row_weights_prod = recency_weights(
+            len(y), getattr(exp_cfg, 'recency_half_life_days', 0.0),
+            exp_cfg.interval_minutes,
+        )
         raw_cov_cols_prod = []
         window_size_prod = None
         future_periods_pre = getattr(exp_cfg, 'future_periods', 48)
@@ -6602,6 +6778,14 @@ class MLForecastLabApp:
                 seq_kwargs['future_feature_cols'] = list(prod_future_features_df.columns)
                 if future_cov_prod:
                     seq_kwargs['future_covariate_names'] = list(future_cov_prod)
+                # v2.64.0: recency weights, as in _build_training_windows.
+                _window_weights_prod = window_recency_weights(
+                    _row_weights_prod, len(seq_y), kept=_kept_prod,
+                    n_all=len(_win_prod) - window_size_prod
+                    - max(horizon_steps_prod) + 1,
+                )
+                if _window_weights_prod is not None:
+                    seq_kwargs['sample_weight'] = _window_weights_prod
                 y_train_seq = seq_y
                 X_train_seq = X[-len(seq_y):]
                 logger.info(
@@ -6615,15 +6799,41 @@ class MLForecastLabApp:
             else:
                 is_neural = False
                 await asyncio.get_running_loop().run_in_executor(
-                    None, lambda: model.fit(X, y, feature_names=feature_cols),
+                    None, lambda: model.fit(
+                        X, y, feature_names=feature_cols,
+                        sample_weight=_row_weights_prod,
+                    ),
                 )
         else:
             await asyncio.get_running_loop().run_in_executor(
-                None, lambda: model.fit(X, y, feature_names=feature_cols),
+                None, lambda: model.fit(
+                    X, y, feature_names=feature_cols,
+                    sample_weight=_row_weights_prod,
+                ),
             )
 
         train_time = time.time() - train_start
         logger.info(f"Training completed in {train_time:.1f}s")
+        # v2.64.0: the level factor of a log_transform forecast, as in
+        # _retrain_and_cache.
+        log_level_prod = 1.0
+        if exp_cfg.log_transform:
+            _wf_level = missing_report.get("window_frame")
+            log_level_prod = await asyncio.get_running_loop().run_in_executor(
+                None, lambda: _fitted_log_level_factor(
+                    model, exp_cfg, X, y, _row_weights_prod,
+                    seq_kwargs=seq_kwargs if is_neural else None,
+                    seq_y=y_train_seq if is_neural else None,
+                    history=(
+                        _wf_level["target"] if _wf_level is not None else None
+                    ),
+                    frame=combined, feature_cols=feature_cols,
+                    held_covariates=_held_covariate_columns(
+                        exp_cfg, combined.columns,
+                        missing_report.get("indicator_cols") or [],
+                    ),
+                ),
+            )
 
         # 5. Generate full forecast curve at regular intervals
         n_lags = 12
@@ -6999,6 +7209,8 @@ class MLForecastLabApp:
         if exp_cfg.log_transform:
             y_pred = np.expm1(y_pred).astype(np.float32)
             y_pred = np.maximum(y_pred, 0.0)
+            # v2.64.0: at the level of the measured values.
+            y_pred = (y_pred * float(log_level_prod)).astype(np.float32)
             # Upper clamp: stop a log-space divergence (expm1 → ~1e30) from
             # being published to HA / logged. Reference is the training max.
             try:
@@ -7770,6 +7982,19 @@ class MLForecastLabApp:
             seq_kwargs['future_covariate_names'] = list(
                 neural_future_cov_names
             )
+        # v2.64.0: recency weights, placed as the benchmark places them
+        # in a fold. fit() receives them with the other window settings.
+        _window_weights = window_recency_weights(
+            recency_weights(
+                len(combined),
+                getattr(exp_cfg, 'recency_half_life_days', 0.0),
+                exp_cfg.interval_minutes,
+            ),
+            len(seq_y), kept=_kept_rt,
+            n_all=len(_win_rt) - window_size - max(horizon_steps) + 1,
+        )
+        if _window_weights is not None:
+            seq_kwargs['sample_weight'] = _window_weights
         logger.info(
             f"  Extended training windows: "
             f"{window_size} past + {len(horizon_steps)} future "
@@ -7837,6 +8062,12 @@ class MLForecastLabApp:
         _apply_seasonal_period(model, exp_cfg, self.config)
 
         # Train
+        # v2.64.0: recency_half_life_days weights this fit as it weights
+        # the benchmark's (None when the setting is 0).
+        _row_weights = recency_weights(
+            len(y), getattr(exp_cfg, 'recency_half_life_days', 0.0),
+            exp_cfg.interval_minutes,
+        )
         is_neural = model.is_neural
         seq_kwargs = {}
         if is_neural:
@@ -7882,6 +8113,7 @@ class MLForecastLabApp:
                     lambda: model.fit(
                         X, y, epoch_callback=_cancel_cb,
                         feature_names=feature_cols,
+                        sample_weight=_row_weights,
                     ),
                 )
         else:
@@ -7894,6 +8126,7 @@ class MLForecastLabApp:
                 None, lambda: model.fit(
                     X, y, epoch_callback=_cancel_cb,
                     feature_names=feature_cols,
+                    sample_weight=_row_weights,
                 ),
             )
 
@@ -7941,6 +8174,28 @@ class MLForecastLabApp:
                 logger.debug(f"debug_dump training hook failed: {e}")
 
         logger.info(f"  {prod_model_name} trained on {len(X)} samples")
+        # v2.64.0: a log_transform forecast is multiplied by this once it
+        # is back in the sensor's units, so that it keeps the level of the
+        # measured values. Read off the fit while its inputs are at hand
+        # and kept with the model.
+        log_level = 1.0
+        if exp_cfg.log_transform:
+            _wf_level = missing_report.get("window_frame")
+            log_level = await asyncio.get_running_loop().run_in_executor(
+                None, lambda: _fitted_log_level_factor(
+                    model, exp_cfg, X, y, _row_weights,
+                    seq_kwargs=seq_kwargs if is_neural else None,
+                    seq_y=y_train_seq if is_neural else None,
+                    history=(
+                        _wf_level["target"] if _wf_level is not None else None
+                    ),
+                    frame=combined, feature_cols=feature_cols,
+                    held_covariates=_held_covariate_columns(
+                        exp_cfg, combined.columns,
+                        missing_report.get("indicator_cols") or [],
+                    ),
+                ),
+            )
         # Surface the feature set the model was actually trained with, so a
         # user who enabled a covariate or solar toggle and then retrained can
         # verify that the new column actually made it into the trained model.
@@ -7991,6 +8246,7 @@ class MLForecastLabApp:
             # it from a window that has slid since.
             "covariate_transforms": cov_transforms,
             "computed_sources": sorted(_computed_source_columns(exp_cfg)),
+            "log_level_factor": log_level,
             "combined": combined,
             "exp_cfg": exp_cfg,
             "trained_at": trained_at,
@@ -10132,6 +10388,12 @@ class MLForecastLabApp:
         if exp_cfg.log_transform:
             y_pred = np.expm1(y_pred).astype(np.float32)
             y_pred = np.maximum(y_pred, 0.0)
+            # v2.64.0: the level factor kept with the model at its fit.
+            # Applied to the published values only; the recursion above ran
+            # on the model's own output.
+            y_pred = (
+                y_pred * float(cache.get("log_level_factor", 1.0))
+            ).astype(np.float32)
             # Upper clamp against a log-space divergence (expm1 → ~1e30) so a
             # blown-up value is never published to HA / logged. The training
             # target (combined["target"]) is in log space here.
@@ -10226,6 +10488,9 @@ class MLForecastLabApp:
                     ds_future=fc.ds_future,
                     model_version=cache.get("model_version"),
                     log_transform_applied=bool(exp_cfg.log_transform),
+                    log_level_factor=float(
+                        cache.get("log_level_factor", 1.0)
+                    ),
                 )
             except Exception as e:
                 logger.debug(f"debug_dump forecast hook failed: {e}")
@@ -11024,7 +11289,14 @@ class MLForecastLabApp:
                         )
                     else:
                         # Tree path: flat features
-                        m.fit(X_tr_h, y_tr_h, feature_names=feature_cols)
+                        m.fit(
+                            X_tr_h, y_tr_h, feature_names=feature_cols,
+                            sample_weight=recency_weights(
+                                len(y_tr_h),
+                                getattr(exp_cfg, 'recency_half_life_days', 0.0),
+                                exp_cfg.interval_minutes,
+                            ),
+                        )
                         p = m.predict(X_te_h)
                         one_step = shown = np.asarray(
                             p.ravel() if p.ndim > 1 else p, dtype=np.float64,

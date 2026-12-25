@@ -189,6 +189,11 @@ try:
             if self.affine:
                 self.affine_weight = _nn.Parameter(_torch.ones(self.n_channels))
                 self.affine_bias = _nn.Parameter(_torch.zeros(self.n_channels))
+            # v2.64.0: the smallest scale a window may divide a channel by,
+            # in the channel's own unit. Zero leaves the channel as it was
+            # before the floor existed, which is what the target channel
+            # and a checkpoint saved without the buffer get.
+            self.register_buffer("scale_floor", _torch.zeros(self.n_channels))
             # Per-forward-pass state (not buffers — differ per batch).
             self._mean: Optional["torch.Tensor"] = None
             self._stdev: Optional["torch.Tensor"] = None
@@ -231,13 +236,54 @@ try:
             # through the normalisation itself.
             mean = src.mean(dim=1, keepdim=True).detach()
             var = src.var(dim=1, keepdim=True, unbiased=False).detach()
-            stdev = _torch.sqrt(var + self.eps)
+            # v2.64.0: a channel can be flat over the past block and not
+            # over the future one (a weekend flag on a Friday, a forecast
+            # of rain after a dry day), and a channel with no known future
+            # holds a zero there. Divided by sqrt(eps), those positions
+            # reached the network hundreds of units out. With a floor the
+            # divisor is never below the channel's spread over the training
+            # windows, so no input exceeds its distance from the window
+            # mean in those units. ``eps`` is an amount in the channel's
+            # unit and is not needed where the floor applies.
+            floor = self.scale_floor.view(1, 1, -1)
+            stdev = _torch.where(
+                floor > 0,
+                _torch.maximum(_torch.sqrt(var), floor),
+                _torch.sqrt(var + self.eps),
+            )
             self._mean = mean
             self._stdev = stdev
             x_norm = (x - mean) / stdev
             if self.affine:
                 x_norm = x_norm * self.affine_weight + self.affine_bias
             return x_norm
+
+        def set_scale_floor(self, floor) -> None:
+            """Set the per-channel floor from the training windows' spread.
+
+            ``floor`` has one value per channel, in the channel's unit. The
+            target channel's entry is ignored: its scale is the one the
+            prediction is multiplied back by, and stays the window's own.
+            """
+            values = _torch.as_tensor(
+                np.asarray(floor, dtype=np.float32), dtype=self.scale_floor.dtype,
+            ).clone()
+            if values.shape != self.scale_floor.shape:
+                raise ValueError(
+                    f"scale floor has {tuple(values.shape)} values for "
+                    f"{self.n_channels} channels"
+                )
+            values[self.target_channel] = 0.0
+            with _torch.no_grad():
+                self.scale_floor.copy_(values)
+
+        def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+            # A checkpoint saved before v2.64.0 has no floor. Zero normalises
+            # its inputs the way the network was trained on them.
+            key = prefix + "scale_floor"
+            if key not in state_dict:
+                state_dict[key] = _torch.zeros(self.n_channels)
+            super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
         def denormalize(self, y: "torch.Tensor") -> "torch.Tensor":
             """
@@ -513,6 +559,97 @@ def resolve_tree_loss_for_target(loss_fn: str, y, model_name: str = "tree") -> s
     except Exception:  # never let a guard break training
         pass
     return loss_fn
+
+
+def tree_target_standardisation(y, loss: str) -> Tuple[float, float]:
+    """Centre and scale a tree backend fits its target on (v2.64.0).
+
+    A tree library's Huber threshold, its L1 penalty on leaf values, its
+    early-stopping margin and (XGBoost) the value boosting starts from are
+    all amounts in the target's own unit. Left there, the same load fitted
+    in W and in kW gave different models: in W every residual lay far past
+    the threshold, so LightGBM published a nearly flat line and XGBoost a
+    constant outside the sensor's range, and a sensor with readings around
+    0.01 was regularised into a constant. Fitting on ``(y - centre) /
+    scale`` and predicting ``raw * scale + centre`` makes every such
+    amount a number of standard deviations of the training target, so the
+    fit does not depend on the unit or on an offset (degrees Celsius
+    against kelvin).
+
+    Returns ``(0.0, 1.0)`` — no change — for the Tweedie objectives
+    (``tweedie``, and ``dilate`` which the tree backends map onto it): they
+    need the non-negative target itself, and their level is handled by
+    ``log_link_level_scale``. Also when the target has no spread or no
+    finite value.
+    """
+    if loss in ("tweedie", "dilate"):
+        return 0.0, 1.0
+    try:
+        arr = np.asarray(y, dtype=float).ravel()
+        arr = arr[np.isfinite(arr)]
+    except Exception:
+        return 0.0, 1.0
+    if arr.size == 0:
+        return 0.0, 1.0
+    centre = float(arr.mean())
+    scale = float(arr.std())
+    if not np.isfinite(scale) or scale <= 1e-12 * max(1.0, abs(centre)):
+        return centre if np.isfinite(centre) else 0.0, 1.0
+    return centre, scale
+
+
+def tree_prediction_in_target_units(raw, training_metadata) -> np.ndarray:
+    """A tree booster's output brought back to the target's unit: the
+    standardisation of ``tree_target_standardisation`` undone, then the
+    Tweedie level correction (``log_link_level_scale``). A model saved
+    without either is returned as predicted."""
+    out = np.asarray(raw, dtype=float)
+    scale = float(training_metadata.get("target_scale", 1.0))
+    centre = float(training_metadata.get("target_center", 0.0))
+    if scale != 1.0 or centre != 0.0:
+        out = out * scale + centre
+    level = float(training_metadata.get("level_scale", 1.0))
+    if level != 1.0:
+        out = out * level
+    return np.asarray(out, dtype=np.float32)
+
+
+def instance_norm_scale_floor(X_windows, past_window_size=None) -> np.ndarray:
+    """Per-channel spread of the training windows' past blocks (v2.64.0).
+
+    The value a backend with per-window normalisation never divides a
+    non-target channel by less than. A window normalises each channel by
+    its own spread over the past block, which is zero for a flag or a
+    forecast that happened not to change there; this is the spread the
+    channel has over the whole of training.
+
+    A channel that never varied in training has no spread to go by and
+    gets 1.0, the value the dataset-level scaling of the same backends
+    uses for it. Read in blocks of windows: the windows of a long history
+    on a five-minute grid do not fit in memory a second time as float64.
+    """
+    X = np.asarray(X_windows)
+    if X.ndim != 3:
+        raise ValueError(f"expected (windows, steps, channels), got {X.shape}")
+    n_windows, past, n_channels = X.shape
+    if n_windows == 0:
+        return np.ones(n_channels, dtype=np.float32)
+    if past_window_size is not None and 0 < int(past_window_size) < past:
+        past = int(past_window_size)
+    # Sums are taken about one window's level, so a channel whose level is
+    # large beside its spread loses nothing to rounding.
+    offset = X[0, :past, :].astype(np.float64).mean(axis=0)
+    total = np.zeros(n_channels)
+    total_sq = np.zeros(n_channels)
+    for start in range(0, n_windows, 256):
+        block = X[start:start + 256, :past, :].astype(np.float64) - offset
+        total += block.sum(axis=(0, 1))
+        total_sq += np.square(block).sum(axis=(0, 1))
+    count = n_windows * past
+    mean = total / count
+    spread = np.sqrt(np.maximum(total_sq / count - np.square(mean), 0.0))
+    varied = spread > 1e-8 * np.maximum(1.0, np.abs(mean + offset))
+    return np.where(varied, spread, 1.0).astype(np.float32)
 
 
 def history_before_windows(history, window_step_index, n_values: int):
@@ -906,6 +1043,23 @@ class ForecastModel(ABC):
                 raise
             except Exception:
                 pass  # Never let callback errors break training
+
+    @staticmethod
+    def _fit_instance_norm_floor(net, X_windows, past_window_size=None) -> None:
+        """Give every per-window normalisation in ``net`` its scale floor
+        from the windows the network is about to be trained on (v2.64.0).
+
+        It is a buffer of the network, so it is saved with the checkpoint
+        and a reloaded model normalises its inputs as the trained one did.
+        """
+        if _RevIN is None:
+            return
+        layers = [m for m in net.modules() if isinstance(m, _RevIN)]
+        if not layers:
+            return
+        floor = instance_norm_scale_floor(X_windows, past_window_size)
+        for layer in layers:
+            layer.set_scale_floor(floor)
 
     @staticmethod
     def _tail_val_split(n_total: int, val_split: float, gap: int = 0):

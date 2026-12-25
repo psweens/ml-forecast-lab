@@ -916,6 +916,50 @@ def reshape_for_sequence(
     return X_seq
 
 
+def recency_weights(
+    n_samples: int, half_life_days, interval_minutes,
+) -> Optional[np.ndarray]:
+    """Exponential recency weights for ``n_samples`` training rows in time
+    order, with mean one, or ``None`` when ``recency_half_life_days`` is 0.
+
+    A row one half-life older than another counts half as much. v2.64.0:
+    one rule for every fit. The benchmark weighted its folds this way and
+    the retrain that publishes fitted with equal weights, so the setting
+    changed the ranking and never the forecast.
+    """
+    try:
+        half_life_days = float(half_life_days or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if half_life_days <= 0 or n_samples <= 0:
+        return None
+    half_life = max(1, half_life_days * (24 * 60 / interval_minutes))
+    decay_rate = np.log(2) / half_life
+    weights = np.exp(decay_rate * np.arange(n_samples))
+    return weights / weights.sum() * n_samples
+
+
+def window_recency_weights(
+    row_weights, n_windows: int, kept=None, n_all: Optional[int] = None,
+) -> Optional[np.ndarray]:
+    """The recency weight of each training window: that of the row its
+    labels occupy, the windows being aligned with the end of the rows.
+
+    ``kept`` are the windows a label mask left, as indices into all
+    ``n_all`` of them: each keeps the weight of its own position, not a
+    neighbour's. Without a mask the newest ``n_windows`` rows' weights.
+    """
+    if row_weights is None:
+        return None
+    row_weights = np.asarray(row_weights)
+    n_rows = len(row_weights)
+    if kept is not None and n_all is not None:
+        offsets = n_rows - int(n_all) + np.asarray(kept)
+    else:
+        offsets = n_rows - int(n_windows) + np.arange(int(n_windows))
+    return row_weights[np.clip(offsets, 0, n_rows - 1)]
+
+
 def grid_step_index(index, positions=None) -> Optional[np.ndarray]:
     """Epoch-anchored grid-step number of selected rows of a regular grid.
 

@@ -2,7 +2,7 @@
 Verdict of the comparison with the production model (v2.62.0).
 
 The Results tab says whether the benchmark's top model beat the promoted
-production model "consistently". Up to v2.61.0 that verdict called equally
+production model "consistently". Up to v2.60.0 that verdict called equally
 good models different in an eighth to a half of simulated benchmarks,
 against the one in twenty its 95 % interval states, for two reasons:
 

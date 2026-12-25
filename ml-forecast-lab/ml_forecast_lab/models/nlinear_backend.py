@@ -373,6 +373,9 @@ class NLinearModel(ForecastModel):
 
         self._model = self._build_model(seq_len, n_channels,
                                         n_horizons=self._n_horizons)
+        # v2.64.0: no window divides a channel by less than its spread
+        # over these windows.
+        self._fit_instance_norm_floor(self._model, X_tr, self._past_window_size)
         optimiser = self._build_optimiser(
             self._model.parameters(), self.optimiser, self.learning_rate,
         )

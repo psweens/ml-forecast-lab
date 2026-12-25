@@ -1,11 +1,13 @@
 # Statistical-validity audit (v2.59.0, 2026-12)
 
 **Status:** Open. Findings 1, 2 and 10 to 14 were fixed in v2.60.0
-([bands and published totals](2026-12-bands-and-published-totals.md)) and
+([bands and published totals](2026-12-bands-and-published-totals.md)),
 findings 5 to 8 and 15 to 24 in v2.62.0
-([benchmark and tuning](2026-12-benchmark-and-tuning.md)); the rest are
-pinned by failing tests and unfixed. Each open finding names a fix
-direction, not a design.
+([benchmark and tuning](2026-12-benchmark-and-tuning.md)) and findings 3,
+4, 9 and 26 to 31 in v2.64.0
+([what the models are trained on](2026-12-model-inputs.md)); the rest (25
+and 32 to 38) are pinned by failing tests and unfixed. Each open finding
+names a fix direction, not a design.
 
 The audit looked for defects that raise no error but make a forecast, band,
 accuracy figure or benchmark ranking wrong. It covered leakage, cumulative
@@ -33,7 +35,8 @@ the mechanism is established but the size on a given sensor is not.
 **Order of work.** Findings 1, 2 and 10 to 14 need no retrain. Findings 5 to 8
 and 15 to 24 change rankings, not models. Findings 3, 4, 9 and 26 to 31 change
 what models are trained on and should share one `CACHE_SCHEMA_VERSION` bump.
-Findings 32 to 38 affect analytics and totals only. Two pairs interact:
+Findings 32 to 38 affect analytics and totals only, and finding 25 is fixed
+at inference alone, so it ships with them. Two pairs interact:
 18 exposes 20 for the statistical backends, and 4 and 26 together decide what an
 idle interval means.
 
@@ -63,6 +66,8 @@ For sensors measured in kW or W, the published cumulative forecast adds up the p
 
 ### 3. Default tree loss and the unit of the target (high)
 
+**Fixed in v2.64.0.** See [what the models are trained on](2026-12-model-inputs.md).
+
 The default training loss treats any error above about one unit as an outlier, and the tree models' target is never rescaled. For a sensor in watts or degrees, XGBoost publishes a constant far outside the sensor's range, LightGBM a nearly flat line in watts, and CatBoost a forecast well below the true level.
 
 - **Measured:** Household load in watts, 30 days, default loss, day-ahead forecasts: XGBoost publishes a constant 12,000,000 W (actual 141 to 3,420 W); LightGBM stays between 460 and 478 W; CatBoost is 55 % low. In the app's own benchmark LightGBM's one-step error is 97 W, against 56 W once the threshold is scaled, and both default tree models rank below a constant on the day-ahead score.
@@ -71,6 +76,8 @@ The default training loss treats any error above about one unit as an outlier, a
 - **Tests:** `test_audit_tree_models.py::TestDefaultLossAtAnyScale::test_forecast_is_the_same_in_watts_and_kilowatts`, `test_audit_tree_models.py::TestDefaultLossAtAnyScale::test_room_temperature_forecast_stays_near_the_readings`
 
 ### 4. Labels of sensors that log on change (high)
+
+**Fixed in v2.64.0.** See [what the models are trained on](2026-12-model-inputs.md).
 
 For a power sensor, each interval's label is the plain average of the logged changes, not the average over time. A load that cycles on and off is therefore learned, forecast and scored near its running power instead of its true average.
 
@@ -124,6 +131,8 @@ The one-step leaderboard scores sequence models, including the seasonal-naive ba
 - **Tests:** `test_audit_benchmark_protocol.py::TestSameRows::test_identical_forecasts_get_identical_fold_scores`
 
 ### 9. Near-zero scales in per-window normalisation (high)
+
+**Fixed in v2.64.0.** See [what the models are trained on](2026-12-model-inputs.md).
 
 Some neural backends divide each input by its spread over the past day. Inputs that were flat that day, such as the weekend flag or the 36-hour maximum, are divided by almost zero, so their future values arrive hugely inflated and distort the forecast.
 
@@ -314,6 +323,8 @@ For energy counters, a forecast issued part-way through an interval treats the u
 
 ### 26. Long gaps partly interpolated (medium)
 
+**Fixed in v2.64.0.** See [what the models are trained on](2026-12-model-inputs.md).
+
 A gap longer than the 90-minute limit is meant to stay empty, but its first 90 minutes are filled with a ramp towards the next reading. That invents labels nobody measured and lets a later reading alter earlier ones.
 
 - **Measured:** Daily 7 kW car charger, 30 min, idle time declared as 0: mean label 56% above the true average, 14% with only this fixed; 3 idle half-hours a day labelled as drawing power.
@@ -322,6 +333,8 @@ A gap longer than the 90-minute limit is meant to stay empty, but its first 90 m
 - **Tests:** `test_audit_labels.py::test_idle_load_is_not_labelled_as_running`, `test_audit_labels.py::test_long_outage_has_no_labels`, `test_audit_labels.py::test_reading_after_a_long_outage_does_not_change_labels_before_it`
 
 ### 27. Regularisation fixed in target units (medium)
+
+**Fixed in v2.64.0.** See [what the models are trained on](2026-12-model-inputs.md).
 
 Two of the tree models' brakes on over-fitting (LightGBM's early-stopping margin and the L1 penalty, which XGBoost shares) are fixed amounts in the sensor's own unit. A sensor whose readings vary by about 0.01 or less per interval is forecast with little daily shape, or as a constant.
 
@@ -332,6 +345,8 @@ Two of the tree models' brakes on over-fitting (LightGBM's early-stopping margin
 
 ### 28. Log transform level (medium)
 
+**Fixed in v2.64.0.** See [what the models are trained on](2026-12-model-inputs.md).
+
 With the log transform on, the published forecast is the exponential of an average of logarithms, which lies below the true average. Values and daily totals come out low, most of all on the burst-type sensors the app recommends the option for.
 
 - **Measured:** Ten daily retrain-and-publish runs, total forecast against measured. Seasonal profile on burst demand: 0.94-0.98 without the transform, 0.54-0.57 with it. LightGBM on a load in watts: 1.00-1.01 against 0.86-0.90. On a load in kWh per half hour the loss was only 1-5%.
@@ -340,6 +355,8 @@ With the log transform on, the published forecast is the exponential of an avera
 - **Tests:** `test_audit_tuning_and_parity.py::TestLogTransformLevel::test_level_with_the_transform`
 
 ### 29. Recency weighting missing in production (medium)
+
+**Fixed in v2.64.0.** See [what the models are trained on](2026-12-model-inputs.md).
 
 The recency half-life setting weights recent data only in the benchmark. The model that publishes is trained with equal weights, so the setting never changes the forecast and the ranked model is not the deployed one.
 
@@ -350,6 +367,8 @@ The recency half-life setting weights recent data only in the benchmark. The mod
 
 ### 30. MAD outlier clip (medium)
 
+**Fixed in v2.64.0.** See [what the models are trained on](2026-12-model-inputs.md).
+
 The 'MAD (robust)' outlier setting, described as gentler on heavy-tailed data, cuts most real peaks from any target that mostly sits at a low background level. Training data, scores and forecasts all shrink, so the benchmark looks good.
 
 - **Measured:** Share of 30-day total removed at 30 min: intermittent hot water 78% (default method 0.4%), house load 31% (0.0%), house load with overnight car charging 63% (0.0%).
@@ -358,6 +377,8 @@ The 'MAD (robust)' outlier setting, described as gentler on heavy-tailed data, c
 - **Tests:** `test_audit_labels.py::test_mad_keeps_the_use_of_an_intermittent_target`
 
 ### 31. load_subtract energy counter under a power target (medium)
+
+**Fixed in v2.64.0.** See [what the models are trained on](2026-12-model-inputs.md).
 
 When a daily energy counter is subtracted from a power target, the app takes energy per interval away from average power. Only part of the load is removed, so the forecast still contains most of what the user asked to exclude.
 

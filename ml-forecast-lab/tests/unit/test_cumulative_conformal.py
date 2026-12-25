@@ -154,14 +154,16 @@ class TestConformalQuantiles:
             assert cq["total_samples"] == before[flag] + 1
 
     def test_raw_mode_is_unchanged(self, cumulative_db):
-        """Default (non-cumulative) calls keep the pre-v2.52.4 semantics:
-        |predicted − raw grid value| over every bin with an actual."""
+        """Default (non-cumulative) calls score |predicted − raw grid
+        value| over every bin with an actual. v2.64.0: the raw grid holds
+        a reading until the next, so the quiet bins, which a change-only
+        recorder leaves without rows, have the value the sensor held."""
         db, table, idx, inc, counter, keep, resid = cumulative_db
         cq = db.get_conformal_quantiles(
             EXP, table, level=LEVEL, model_name="lightgbm",
             model_version="v1", interval_minutes=INTERVAL,
         )
-        present = keep.copy()
+        present = np.ones(len(idx), dtype=bool)
         present[0] = False  # no forecast targets the first bin
         raw_resid = np.abs(inc[present] + resid[present] - counter[present])
         assert cq["total_samples"] == int(present.sum())
@@ -212,7 +214,8 @@ class TestCoverage:
             EXP, table, interval_minutes=INTERVAL,
             model_name="lightgbm", model_version="v1",
         )
-        present = keep.copy()
+        # v2.64.0: quiet bins included, at the value the sensor held.
+        present = np.ones(len(idx), dtype=bool)
         present[0] = False
         inside = np.abs(counter[present] - inc[present]) <= 0.1
         assert cov["overall"]["n"] == int(present.sum())

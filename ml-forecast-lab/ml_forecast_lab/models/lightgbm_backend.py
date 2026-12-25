@@ -15,6 +15,7 @@ import numpy as np
 
 from .base import (
     ForecastModel, log_link_level_scale, resolve_tree_loss_for_target,
+    tree_prediction_in_target_units, tree_target_standardisation,
 )
 
 logger = logging.getLogger(__name__)
@@ -181,10 +182,18 @@ class LightGBMModel(ForecastModel):
             X_val, y_val = eval_set
             w_train = sample_weight
 
+        # Tweedie rejects negative labels; demote on a signed target so a
+        # whole benchmark does not hard-fail. See resolve_tree_loss_for_target.
+        _loss = resolve_tree_loss_for_target(self.loss_fn, y_train, self.name)
+        # v2.64.0: fitted in standard deviations of the training target, so
+        # the Huber threshold, reg_alpha and the stopping margin below do
+        # not depend on the sensor's unit. See tree_target_standardisation.
+        y_centre, y_scale = tree_target_standardisation(y_train_split, _loss)
+
         # Prepare training and validation data for LightGBM
         train_data = lgb.Dataset(
             X_train_split,
-            label=y_train_split,
+            label=(np.asarray(y_train_split, dtype=float) - y_centre) / y_scale,
             weight=w_train,
             free_raw_data=False,
         )
@@ -192,7 +201,7 @@ class LightGBMModel(ForecastModel):
 
         val_data = lgb.Dataset(
             X_val,
-            label=y_val,
+            label=(np.asarray(y_val, dtype=float) - y_centre) / y_scale,
             reference=train_data,
             free_raw_data=False,
         )
@@ -213,9 +222,6 @@ class LightGBMModel(ForecastModel):
             # split surfaced in Smart Setup's per-family loss breakdown).
             "dilate": "tweedie",
         }
-        # Tweedie rejects negative labels; demote on a signed target so a
-        # whole benchmark does not hard-fail. See resolve_tree_loss_for_target.
-        _loss = resolve_tree_loss_for_target(self.loss_fn, y_train, self.name)
         objective = objective_map.get(_loss, "huber")
         params = {
             "objective": objective,
@@ -260,7 +266,8 @@ class LightGBMModel(ForecastModel):
             # since the actual stopping decision is owned by
             # lgb.early_stopping below; this callback is just for
             # progress reporting.
-            val_loss = env.evaluation_result_list[0][2]
+            # Reported in the target's unit (RMSE scales with the target).
+            val_loss = env.evaluation_result_list[0][2] * y_scale
             if val_loss < best_val_loss * (1.0 - min_delta):
                 best_val_loss = val_loss
                 patience_counter = 0
@@ -327,6 +334,8 @@ class LightGBMModel(ForecastModel):
             "best_iteration": best_iteration,
             "feature_importances": feature_importances,
             "num_features": len(self.feature_names_),
+            "target_center": y_centre,
+            "target_scale": y_scale,
         }
         if objective == "tweedie":
             # v2.58.0: see log_link_level_scale.
@@ -379,11 +388,9 @@ class LightGBMModel(ForecastModel):
                 f"but got {X.shape[1]}"
             )
 
-        predictions = self.model.predict(X)
-        scale = float(self.training_metadata.get("level_scale", 1.0))
-        if scale != 1.0:
-            predictions = predictions * scale
-        return np.array(predictions, dtype=np.float32)
+        return tree_prediction_in_target_units(
+            self.model.predict(X), self.training_metadata,
+        )
 
     def get_params(self) -> Dict[str, Any]:
         """

@@ -262,7 +262,7 @@
                            onchange="saveSettingsToggle(this, 'log_transform')">
                     <span class="toggle-slider"></span>
                 </label>
-                <span class="field-label">Log transform <span class="info-tip">?<span class="tip-text">Apply <code>log1p</code> to the target before training (and the inverse on predictions). Useful when the target is right-skewed (rainfall, occupancy counts, intermittent EV draw) — the loss then weights small and large values more evenly. Leave off for symmetric or already-Gaussian signals (temperature, baseline power).</span></span></span>
+                <span class="field-label">Log transform <span class="info-tip">?<span class="tip-text">Apply <code>log1p</code> to the target before training (and the inverse on predictions). Useful when the target is right-skewed (rainfall, occupancy counts, intermittent EV draw) — the loss then weights small and large values more evenly. The forecast is scaled back so that it totals what was measured over the training data. Leave off for symmetric or already-Gaussian signals (temperature, baseline power).</span></span></span>
             </div>
         </div>
     </div>
@@ -272,7 +272,7 @@
         <h3 class="settings-group-title">Robustness</h3>
         <div class="exp-field-grid" style="grid-template-columns:repeat(3, 1fr);">
             <div class="exp-field">
-                <label class="field-label">Gap handling <span class="info-tip">?<span class="tip-text"><b>Interpolate</b> (default): linearly fill gaps up to the maximum size; longer gaps are dropped. <b>ffill</b> (legacy): forward-fill every gap regardless of length — can inject synthetic flat segments during a recorder outage. <b>Mask</b>: drop every gap row so the model never sees imputed data.</span></span></label>
+                <label class="field-label">Gap handling <span class="info-tip">?<span class="tip-text"><b>Interpolate</b> (default): linearly fill gaps no longer than the maximum; a longer gap is dropped whole. <b>ffill</b> (legacy): forward-fill every gap regardless of length — can inject synthetic flat segments during a recorder outage. <b>Mask</b>: drop every gap row so the model never sees imputed data.</span></span></label>
                 <select class="setting-input" data-field="gap_handling" onchange="saveSettingsField(this)">
                     <option value="interpolate" {% if not exp_config or exp_config.gap_handling == 'interpolate' %}selected{% endif %}>Interpolate (≤ max)</option>
                     <option value="ffill" {% if exp_config and exp_config.gap_handling == 'ffill' %}selected{% endif %}>Forward-fill (legacy)</option>
@@ -280,14 +280,14 @@
                 </select>
             </div>
             <div class="exp-field">
-                <label class="field-label">Gap max (minutes) <span class="info-tip">?<span class="tip-text">Longest gap (in minutes) the <b>Interpolate</b> gap-handling mode will fill. Anything longer is dropped instead of imputed, to avoid faking data through a multi-hour recorder outage. Defaults to 90 min — raise it for slowly-changing signals (temperature) where a 2 h interpolation is still credible; lower it for spiky signals (power) where imputation invents fictitious behaviour.</span></span></label>
+                <label class="field-label">Gap max (minutes) <span class="info-tip">?<span class="tip-text">Longest gap (in minutes) the <b>Interpolate</b> gap-handling mode will fill. Anything longer is dropped instead of imputed, to avoid faking data through a multi-hour recorder outage. It is also how long a sensor that reports only on change is taken to hold its last value: if yours reports nothing for longer while idle, set <b>Idle value</b>. Defaults to 90 min — raise it for slowly-changing signals (temperature) where a 2 h interpolation is still credible; lower it for spiky signals (power) where imputation invents fictitious behaviour.</span></span></label>
                 <input type="number" class="setting-input" data-field="gap_max_minutes" min="1" max="1440"
                        value="{{ exp_config.gap_max_minutes if exp_config else 90 }}"
                        onchange="saveSettingsField(this)">
             </div>
             <div class="exp-field"></div>
             <div class="exp-field">
-                <label class="field-label">Outlier method <span class="info-tip">?<span class="tip-text"><b>Quantile</b> (default): clip the upper tail at the chosen quantile. <b>MAD</b>: robust median ± 3.5 · MAD clip — less aggressive on heavy-tailed but legitimate data like rainfall or occupancy. <b>Off</b>: no clipping — pair with a robust loss (mae / huber) if your sensor has legitimate unbounded values.</span></span></label>
+                <label class="field-label">Outlier method <span class="info-tip">?<span class="tip-text"><b>Quantile</b> (default): clip the upper tail at the chosen quantile. <b>MAD</b>: clip where the robust (median and MAD) z-score exceeds 3.5, and never more than <b>Quantile</b> would — it only ever keeps more of a heavy but legitimate tail, like rainfall or occupancy. <b>Off</b>: no clipping — pair with a robust loss (mae / huber) if your sensor has legitimate unbounded values.</span></span></label>
                 <select class="setting-input" data-field="outlier_method" onchange="saveSettingsField(this)">
                     <option value="quantile" {% if not exp_config or exp_config.outlier_method == 'quantile' %}selected{% endif %}>Quantile</option>
                     <option value="mad" {% if exp_config and exp_config.outlier_method == 'mad' %}selected{% endif %}>MAD (robust)</option>
@@ -295,7 +295,7 @@
                 </select>
             </div>
             <div class="exp-field">
-                <label class="field-label">Outlier quantile <span class="info-tip">?<span class="tip-text">Upper-tail cutoff for the <b>Quantile</b> outlier method (ignored in MAD / Off modes). Values above this percentile of the training data are clipped. Default <code>0.999</code> = clip the top 0.1 %. Lower it (e.g. <code>0.99</code>) if your sensor occasionally spikes to obviously-wrong values; raise it (e.g. <code>0.9999</code>) if real peaks matter for forecasting and you don't want them softened.</span></span></label>
+                <label class="field-label">Outlier quantile <span class="info-tip">?<span class="tip-text">Upper-tail cutoff for the <b>Quantile</b> outlier method, and the most the <b>MAD</b> method will clip (ignored when Off). Values above this percentile of the training data are clipped. Default <code>0.999</code> = clip the top 0.1 %. Lower it (e.g. <code>0.99</code>) if your sensor occasionally spikes to obviously-wrong values; raise it (e.g. <code>0.9999</code>) if real peaks matter for forecasting and you don't want them softened.</span></span></label>
                 <input type="number" class="setting-input" data-field="outlier_quantile" min="0.9" max="0.9999" step="0.0005"
                        value="{{ exp_config.outlier_quantile if exp_config else 0.999 }}"
                        onchange="saveSettingsField(this)">
@@ -330,7 +330,7 @@
                        onchange="saveSettingsField(this)">
             </div>
             <div class="exp-field">
-                <label class="field-label">Recency half-life (days) <span class="info-tip">?<span class="tip-text">Half-life for exponential recency weighting. Recent samples get higher weight. Set to 0 to disable.</span></span></label>
+                <label class="field-label">Recency half-life (days) <span class="info-tip">?<span class="tip-text">Half-life for exponential recency weighting. Recent samples get higher weight, in benchmarks and in the production model alike. Set to 0 to disable.</span></span></label>
                 <input type="number" class="setting-input" data-field="recency_half_life_days" min="0" max="365" step="0.5"
                        value="{{ exp_config.recency_half_life_days if exp_config else 0 }}"
                        onchange="saveSettingsField(this)">

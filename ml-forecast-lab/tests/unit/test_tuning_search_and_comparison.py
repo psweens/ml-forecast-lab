@@ -1,7 +1,7 @@
 """v2.62.0: what a tuning run searches on, which trial it applies, and what
 its default-versus-tuned comparison is measured on.
 
-Defects pinned (all live up to v2.61.0):
+Defects pinned (all live up to v2.60.0):
 
 - The trial offered for "Apply Tuned Params" was the one with the best
   average rank on one-step MAE, RMSE and MASE, whatever the search had

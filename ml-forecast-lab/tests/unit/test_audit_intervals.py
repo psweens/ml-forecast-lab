@@ -171,8 +171,11 @@ def logged(tmp_path_factory):
         bins = pd.date_range(CURRENT_BIN - n * STEP, periods=n + 1 + HORIZON, freq=STEP)
         actual = LEVEL + rng.normal(size=len(bins))
         measured = bins <= CURRENT_BIN
+        # One reading at the start of each interval, which it then holds:
+        # the interval's value is that reading (v2.64.0: an interval's
+        # actual is the time average of the held state).
         db.store_history(db.safe_table_name(ENTITY), pd.DataFrame({
-            "ds": bins[measured] + pd.Timedelta(minutes=1),
+            "ds": bins[measured],
             "value": actual[measured],
         }))
         skill = 1.0 - np.asarray(spread) ** 2

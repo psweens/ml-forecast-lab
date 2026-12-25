@@ -16,7 +16,10 @@ from typing import Any, Dict, Optional
 import numpy as np
 
 from .base import ForecastModel, resolve_tree_loss_for_target
-from .base import log_link_level_scale
+from .base import (
+    log_link_level_scale, tree_prediction_in_target_units,
+    tree_target_standardisation,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -183,10 +186,18 @@ class CatBoostModel(ForecastModel):
 
         self.model = CatBoostRegressor(**params)
 
-        train_pool = Pool(X_tr, label=y_tr, weight=w_tr,
-                          feature_names=self.feature_names_)
-        val_pool = Pool(X_val, label=y_val,
-                        feature_names=self.feature_names_)
+        # v2.64.0: fitted in standard deviations of the training target, so
+        # the Huber delta does not depend on the sensor's unit and boosting
+        # starts at the training mean. See tree_target_standardisation.
+        y_centre, y_scale = tree_target_standardisation(y_tr, _loss)
+        train_pool = Pool(
+            X_tr, label=(np.asarray(y_tr, dtype=float) - y_centre) / y_scale,
+            weight=w_tr, feature_names=self.feature_names_,
+        )
+        val_pool = Pool(
+            X_val, label=(np.asarray(y_val, dtype=float) - y_centre) / y_scale,
+            feature_names=self.feature_names_,
+        )
 
         # v2.40.12: patience_limit reads self.patience (was hardcoded
         # 50); min_delta margin prevents micro-improvements from
@@ -209,6 +220,8 @@ class CatBoostModel(ForecastModel):
                     rmse_vals = _eval_values(val_metrics)
                     val_loss = rmse_vals[-1] if rmse_vals else None
                     if val_loss is not None:
+                        # Reported in the target's unit.
+                        val_loss = val_loss * y_scale
                         # v2.40.12: min_delta margin.
                         if val_loss < best_val_loss * (1.0 - min_delta):
                             best_val_loss = val_loss
@@ -259,6 +272,8 @@ class CatBoostModel(ForecastModel):
             "best_iteration": best_iteration,
             "feature_importances": feature_importances,
             "num_features": len(self.feature_names_),
+            "target_center": y_centre,
+            "target_scale": y_scale,
         }
         if loss_function.startswith("Tweedie"):
             # v2.58.0: see log_link_level_scale.
@@ -282,8 +297,9 @@ class CatBoostModel(ForecastModel):
             raise ValueError(
                 f"Expected {len(self.feature_names_)} features, got {X.shape[1]}"
             )
-        scale = float(self.training_metadata.get("level_scale", 1.0))
-        return np.asarray(self.model.predict(X) * scale, dtype=np.float32)
+        return tree_prediction_in_target_units(
+            self.model.predict(X), self.training_metadata,
+        )
 
     def get_params(self) -> Dict[str, Any]:
         return deepcopy({

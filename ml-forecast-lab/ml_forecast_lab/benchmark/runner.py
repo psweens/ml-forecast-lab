@@ -17,7 +17,10 @@ import pandas as pd
 from ml_forecast_lab.models.base import (
     ForecastModel, TrainingCancelled, predict_sequence_with_context,
 )
-from ml_forecast_lab.preprocessing import clamp_forecast_blowup
+from ml_forecast_lab.features import recency_weights, window_recency_weights
+from ml_forecast_lab.preprocessing import (
+    clamp_forecast_blowup, level_log_forecast, log_level_factor,
+)
 
 from .metrics import MetricRegistry, get_metric_registry
 
@@ -70,6 +73,131 @@ def horizon_origin_positions(test_positions, horizon, n_grid):
             0, len(pos) - 1, HORIZON_MAX_ORIGINS_PER_FOLD,
         ).round().astype(int)]
     return pos
+
+
+def grid_target(df, interval_minutes):
+    """``df['target']`` on the complete regular grid its index spans (NaN
+    where a row was excluded), or None when the frame cannot be placed."""
+    if not isinstance(df.index, pd.DatetimeIndex) or len(df) < 2:
+        return None
+    if 'target' not in df.columns:
+        return None
+    interval = max(1, int(interval_minutes))
+    grid = pd.date_range(df.index[0], df.index[-1], freq=f'{interval}min')
+    return df['target'].reindex(grid)
+
+
+def tabular_horizon_forecasts(
+    model, df, feat_names, target, pos, horizon, interval_minutes,
+    country=None, held_covariates=None,
+):
+    """A tabular backend's forecasts for the ``horizon`` steps after each
+    grid position in ``pos``, made the way production makes them:
+    recursively, each step fed the model's own earlier output.
+
+    ``target`` is ``grid_target(df, ...)``. A covariate with a forecast
+    takes the frame's measured values as that forecast (the "perfect
+    covariate" basis); one in ``held_covariates`` has none and is held at
+    its last reading before each issue time, with its indicator (v2.62.0).
+    Returns an array of shape ``(len(pos), horizon)`` in the frame's own
+    space.
+    """
+    from ml_forecast_lab.features import (
+        ENGINEERED_TEMPORAL_COLUMNS, recursive_tree_forecast,
+    )
+    from ml_forecast_lab.preprocessing import is_target_derived_feature
+
+    exo_cols = [
+        c for c in feat_names
+        if c not in ENGINEERED_TEMPORAL_COLUMNS
+        and not is_target_derived_feature(c)
+    ]
+    exogenous = (
+        df[exo_cols].reindex(target.index).ffill().fillna(0.0)
+        if exo_cols else None
+    )
+    # v2.62.0: columns the published forecast cannot know past the
+    # issue time. Row p - 1 is the last row of the history handed to
+    # the forecast below; the ffill above makes it the last supervised
+    # row when that grid slot has no label.
+    carried = []
+    if exogenous is not None:
+        for c, flag in (held_covariates or {}).items():
+            if c in exogenous.columns:
+                carried.append(c)
+                if flag is not None and flag in exogenous.columns:
+                    carried.append(flag)
+    carried_values = (
+        exogenous[carried].to_numpy(dtype=float) if carried else None
+    )
+    out = np.empty((len(pos), int(horizon)))
+    for i, p in enumerate(pos):
+        fc = recursive_tree_forecast(
+            model.predict, feat_names, target.iloc[:p], int(horizon),
+            int(interval_minutes),
+            country=country or None,
+            exogenous=exogenous,
+            held=(
+                dict(zip(carried, carried_values[p - 1]))
+                if carried else None
+            ),
+        )
+        out[i] = fc.to_numpy()
+    return out
+
+
+# v2.64.0: fewest in-sample forecasts a tabular backend's level factor is
+# read from; with fewer its fitted values are used instead.
+LOG_LEVEL_MIN_ORIGINS = 4
+
+
+def tabular_log_level_factor(
+    model, df, feat_names, rows, horizon, interval_minutes,
+    country=None, held_covariates=None, weights=None,
+) -> Optional[float]:
+    """Level factor of a tabular backend under ``log_transform``, read
+    from forecasts made the way they are published (v2.64.0).
+
+    A tree backend's published forecast is recursive: past its first step
+    it runs on its own output, and is smoother than the one-step values
+    the model was fitted to. The smoother a forecast in log space, the
+    further ``expm1`` of it lies below the mean, so fitted values
+    understate the factor the published forecast needs. This issues
+    whole-horizon forecasts from up to ``HORIZON_MAX_ORIGINS_PER_FOLD``
+    issue times spread through ``rows`` (the rows the model was fitted on,
+    positions in ``df``) and returns measured total over forecast total
+    (``preprocessing.log_level_factor``). Only forecasts whose whole
+    horizon lies inside ``rows`` count, so no label after the fitted rows
+    is read. ``weights`` are the fit's per-row sample weights; a forecast
+    takes the weight of the row it is issued from.
+
+    Returns None when fewer than ``LOG_LEVEL_MIN_ORIGINS`` such forecasts
+    exist or the frame has no regular grid.
+    """
+    target = grid_target(df, interval_minutes)
+    if target is None or getattr(model, 'is_neural', False):
+        return None
+    rows = np.asarray(rows, dtype=int)
+    if len(rows) == 0:
+        return None
+    horizon = int(horizon)
+    row_pos = target.index.get_indexer(df.index[rows])
+    end = int(row_pos.max()) + 1
+    pos = horizon_origin_positions(row_pos, horizon, end)
+    if len(pos) < LOG_LEVEL_MIN_ORIGINS:
+        return None
+    forecasts = tabular_horizon_forecasts(
+        model, df, feat_names, target, pos, horizon, interval_minutes,
+        country=country, held_covariates=held_covariates,
+    )
+    values = target.to_numpy(dtype=float)
+    measured = np.stack([values[p:p + horizon] for p in pos])
+    w = None
+    if weights is not None and len(weights) == len(rows):
+        by_pos = np.full(len(values), np.nan)
+        by_pos[row_pos] = np.asarray(weights, dtype=float)
+        w = pd.Series(by_pos).ffill().bfill().to_numpy()[pos]
+    return log_level_factor(measured, forecasts, w)
 
 
 @dataclass
@@ -582,15 +710,12 @@ class BenchmarkRunner:
             # Fallback matches the ExperimentCfg default (0.0 = disabled);
             # a 7.0 fallback here silently enabled recency weighting for
             # any caller building a partial cfg dict (audit F18).
-            half_life_days = self.experiment_cfg.get('recency_half_life_days', 0.0)
-            if half_life_days > 0:
-                interval_min = self.experiment_cfg.get('interval_minutes', 30)
-                half_life = max(1, half_life_days * (24 * 60 / interval_min))
-                decay_rate = np.log(2) / half_life
-                sample_weights = np.exp(decay_rate * np.arange(n_train_samples))
-                sample_weights = sample_weights / sample_weights.sum() * n_train_samples
-            else:
-                sample_weights = None  # Equal weighting when disabled
+            # v2.64.0: the rule the production retrain uses too.
+            sample_weights = recency_weights(
+                n_train_samples,
+                self.experiment_cfg.get('recency_half_life_days', 0.0),
+                self.experiment_cfg.get('interval_minutes', 30),
+            )  # None = equal weighting when disabled
 
             # Generate sliding window sequence data for neural models.
             # When `precomputed_sequences` is provided (tuning, where the
@@ -618,16 +743,10 @@ class BenchmarkRunner:
                         sequence_kwargs['window_step_index'] = pc_fold['window_step_index']
                     y_train = pc_fold['seq_y']
                     X_train = X_train[-len(y_train):]
-                    if sample_weights is not None:
-                        if pc_fold.get('kept') is not None:
-                            _n_flat = len(sample_weights)
-                            _pos = np.clip(
-                                _n_flat - pc_fold['n_windows'] + pc_fold['kept'],
-                                0, _n_flat - 1,
-                            )
-                            sample_weights = sample_weights[_pos]
-                        else:
-                            sample_weights = sample_weights[-len(y_train):]
+                    sample_weights = window_recency_weights(
+                        sample_weights, len(y_train),
+                        kept=pc_fold.get('kept'), n_all=pc_fold.get('n_windows'),
+                    )
                     window_size = pc_fold.get('window_size')
                     neural_cov_cols = pc_fold.get('neural_cov_cols', [])
                     horizon_steps = pc_fold.get('horizon_steps')
@@ -745,27 +864,17 @@ class BenchmarkRunner:
                                     sequence_kwargs['window_step_index'] = _steps
                                 y_train = seq_y
                                 X_train = X_train[-len(seq_y):]
-                                if sample_weights is not None:
-                                    if _kept is not None:
-                                        # Recency weight per window, at the
-                                        # position its labels occupy in the
-                                        # fold. Bit-identical to the tail
-                                        # slice below when nothing was
-                                        # dropped; with drops, each window
-                                        # keeps the weight of its own
-                                        # position instead of inheriting a
-                                        # neighbour's.
-                                        _n_flat = len(sample_weights)
-                                        _n_all = len(df_train_raw) - window_size - (
-                                            max(horizon_steps) if horizon_steps else 0
-                                        ) + (1 if horizon_steps else 0)
-                                        _pos = np.clip(
-                                            _n_flat - _n_all + _kept,
-                                            0, _n_flat - 1,
-                                        )
-                                        sample_weights = sample_weights[_pos]
-                                    else:
-                                        sample_weights = sample_weights[-len(seq_y):]
+                                # Recency weight per window, at the
+                                # position its labels occupy in the fold:
+                                # with drops, each window keeps the weight
+                                # of its own position instead of
+                                # inheriting a neighbour's.
+                                sample_weights = window_recency_weights(
+                                    sample_weights, len(seq_y), kept=_kept,
+                                    n_all=len(df_train_raw) - window_size - (
+                                        max(horizon_steps) if horizon_steps else 0
+                                    ) + (1 if horizon_steps else 0),
+                                )
                                 if precomputed_sequences is not None:
                                     # v2.62.0: keep what was built for the
                                     # later calls of the same study (see
@@ -828,6 +937,14 @@ class BenchmarkRunner:
             # and test metrics are computed on the same horizon.
             y_pred_train = None
             y_train_metric = y_train  # 1D for tree, will be reduced to h=1 for neural
+            # v2.64.0: under log_transform, the factor that brings this
+            # fold's forecasts to the level of the measured values, taken
+            # from the model's forecasts for the rows it was fitted on
+            # (every horizon of a sequence backend's output). Production
+            # multiplies what it publishes by the same factor, so every
+            # forecast this fold scores carries it.
+            fold_level = 1.0
+            _levelled = bool(self.experiment_cfg.get('log_transform'))
             try:
                 if 'sequence_data' in sequence_kwargs and model.is_neural and window_size:
                     yp = predict_sequence_with_context(
@@ -835,6 +952,15 @@ class BenchmarkRunner:
                         sequence_kwargs.get('window_step_index'),
                         history=grid_history,
                     )
+                    if _levelled:
+                        _y_fit = np.asarray(y_train)
+                        _yp_fit = np.asarray(yp)
+                        if _yp_fit.shape != _y_fit.shape:
+                            _y_fit = _y_fit.reshape(len(_y_fit), -1)[:, 0]
+                            _yp_fit = _yp_fit.reshape(len(_yp_fit), -1)[:, 0]
+                        fold_level = log_level_factor(
+                            _y_fit, _yp_fit, sample_weights,
+                        )
                     if yp.ndim == 2:
                         y_pred_train = yp[:, 0]
                     else:
@@ -843,8 +969,33 @@ class BenchmarkRunner:
                         y_train_metric = y_train[:, 0]
                 else:
                     y_pred_train = model.predict(X_train)
-            except Exception:
-                pass  # Never break benchmark for diagnostics
+                    if _levelled:
+                        # From forecasts made as they are published; from
+                        # the fitted values when the fold is too short to
+                        # hold enough of them.
+                        _level = tabular_log_level_factor(
+                            model, df, feat_names, train_idx,
+                            self.experiment_cfg.get('future_periods', 48),
+                            self.experiment_cfg.get('interval_minutes', 30),
+                            country=self.experiment_cfg.get('country') or None,
+                            held_covariates=self.held_covariates,
+                            weights=sample_weights,
+                        )
+                        fold_level = (
+                            _level if _level is not None
+                            else log_level_factor(
+                                y_train, y_pred_train, sample_weights,
+                            )
+                        )
+                y_pred_train = level_log_forecast(y_pred_train, fold_level)
+            except Exception as e:
+                # Never break benchmark for diagnostics
+                if _levelled:
+                    logger.warning(
+                        f'{model.name} fold {fold_idx + 1}: no level factor '
+                        f'for the log transform ({e}); forecasts are scored '
+                        f'as the model returned them'
+                    )
 
             # Full-horizon output of a sequence backend and the timestamp
             # of each row's first target, kept for the published-forecast
@@ -1073,6 +1224,7 @@ class BenchmarkRunner:
                 continue
 
             inference_time = time.time() - inference_start
+            y_pred = level_log_forecast(y_pred, fold_level)
 
             # Published-forecast evaluation inputs. Never breaks a fold.
             try:
@@ -1080,6 +1232,9 @@ class BenchmarkRunner:
                     df, model, feat_names, test_idx, _hz_full, _hz_first_ts,
                 )
                 if _hz is not None:
+                    # v2.64.0: levelled after the recursion, which runs on
+                    # the model's own output as it does in production.
+                    _hz = (_hz[0], level_log_forecast(_hz[1], fold_level))
                     model_result.horizon_folds.append(_hz)
             except Exception as e:
                 logger.debug(
@@ -1295,13 +1450,7 @@ class BenchmarkRunner:
     def _grid_target(self, df: pd.DataFrame) -> Optional[pd.Series]:
         """The frame's target on a complete time grid, NaN where the
         supervised frame has no row. None without a DatetimeIndex."""
-        if not isinstance(df.index, pd.DatetimeIndex) or len(df) < 2:
-            return None
-        if 'target' not in df.columns:
-            return None
-        interval = max(1, int(self.experiment_cfg.get('interval_minutes', 30)))
-        grid = pd.date_range(df.index[0], df.index[-1], freq=f'{interval}min')
-        return df['target'].reindex(grid)
+        return grid_target(df, self.experiment_cfg.get('interval_minutes', 30))
 
     def _fold_horizon_forecasts(
         self, df, model, feat_names, test_idx, seq_full, seq_first_ts,
@@ -1320,11 +1469,6 @@ class BenchmarkRunner:
         Returns ``(first target timestamps, forecasts)`` in the frame's
         own space (log space under ``log_transform``), or None.
         """
-        from ml_forecast_lab.features import (
-            ENGINEERED_TEMPORAL_COLUMNS, recursive_tree_forecast,
-        )
-        from ml_forecast_lab.preprocessing import is_target_derived_feature
-
         target = self._grid_target(df)
         if target is None:
             return None
@@ -1354,41 +1498,11 @@ class BenchmarkRunner:
         if getattr(model, 'is_neural', False):
             return None
 
-        exo_cols = [
-            c for c in feat_names
-            if c not in ENGINEERED_TEMPORAL_COLUMNS
-            and not is_target_derived_feature(c)
-        ]
-        exogenous = (
-            df[exo_cols].reindex(target.index).ffill().fillna(0.0)
-            if exo_cols else None
+        out = tabular_horizon_forecasts(
+            model, df, feat_names, target, pos, horizon, interval,
+            country=self.experiment_cfg.get('country') or None,
+            held_covariates=self.held_covariates,
         )
-        # v2.62.0: columns the published forecast cannot know past the
-        # issue time. Row p - 1 is the last row of the history handed to
-        # the forecast below; the ffill above makes it the last supervised
-        # row when that grid slot has no label.
-        carried = []
-        if exogenous is not None:
-            for c, flag in self.held_covariates.items():
-                if c in exogenous.columns:
-                    carried.append(c)
-                    if flag is not None and flag in exogenous.columns:
-                        carried.append(flag)
-        carried_values = (
-            exogenous[carried].to_numpy(dtype=float) if carried else None
-        )
-        out = np.empty((len(pos), horizon))
-        for i, p in enumerate(pos):
-            fc = recursive_tree_forecast(
-                model.predict, feat_names, target.iloc[:p], horizon, interval,
-                country=self.experiment_cfg.get('country') or None,
-                exogenous=exogenous,
-                held=(
-                    dict(zip(carried, carried_values[p - 1]))
-                    if carried else None
-                ),
-            )
-            out[i] = fc.to_numpy()
         return target.index[pos], out
 
     def score_published_forecasts(

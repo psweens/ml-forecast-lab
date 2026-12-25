@@ -41,7 +41,7 @@ from .preprocessing import (
     subtract_series,
 )
 
-__version__ = "2.63.0"
+__version__ = "2.64.0"
 
 __all__ = [
     # Legacy

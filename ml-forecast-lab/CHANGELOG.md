@@ -1,5 +1,123 @@
 # Changelog
 
+## 2.64.0
+
+**After updating:** every experiment retrains once, on its first run after
+the update, because this release corrects what the models are trained on.
+Forecasts and the Forecast Accuracy figures can move, most of all for the
+sensors named below, so run a benchmark again before comparing models. For
+up to two weeks the upper and lower bands of an experiment whose forecast
+moved can be wider than they need to be.
+
+### Fixed
+
+**Sensors that report only when their value changes are forecast at their true average.**
+
+- Each interval of a power sensor took the plain average of the readings in
+  it. A sensor that reports often while something runs and rarely while it
+  is idle was trained, forecast and scored near its running power.
+- This affected on/off loads measured in W or kW, such as fridges, heat
+  pumps and immersion heaters. In tests their training values were 1.7 to 9
+  times the true average.
+- Each interval is now the average over time, as in Home Assistant's own
+  statistics, for training and for the Forecast Accuracy figures alike.
+- Meters that report every few seconds, solar and temperature sensors
+  change by under 1%. Running totals are not affected.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-model-inputs.md)
+
+**Long gaps in a sensor's history are left out whole.**
+
+- A gap longer than `gap_max_minutes` (90 minutes by default) was meant to
+  be left out of training, but its first 90 minutes were filled with a ramp
+  towards the next reading.
+- This affected sensors that are not running totals, most of all loads that
+  sit idle for hours.
+- A gap is now filled only when all of it is within the limit. A sensor
+  that reports nothing for longer than that is not trained on for that time.
+- If your sensor reports nothing while it is idle, set **Idle value** in
+  Settings, with **Non-negative target** on, so those hours count as idle.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-model-inputs.md)
+
+**Tree models give the same forecast whatever unit the sensor is in.**
+
+- LightGBM, XGBoost and CatBoost used settings that only suit readings of
+  around 1. A sensor in W, or a temperature, could get a nearly flat line,
+  a constant far outside the sensor's range or a forecast well below the
+  true level. A sensor with very small numbers, such as water in m³, got
+  little daily shape.
+- Sensors in kW or kWh per interval were mostly fine, except that
+  CatBoost's forecasts ran about 30% low in tests.
+- These models now work on a rescaled copy of the readings and publish in
+  the sensor's unit as before.
+- On a sensor that reads zero most of the time, XGBoost and CatBoost now
+  forecast nearer the true total, and their MAE rises by about a fifth as a
+  result.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-model-inputs.md)
+
+**Neural models no longer misread inputs that stayed constant for a day.**
+
+- Several neural models scale each input by how much it varied over the
+  past day. An input that had not varied, such as the weekend flag, was
+  blown up and swamped the forecast.
+- This affected DLinear, NLinear, TiDE and CycleNet, most of all with
+  sensors in W. In tests their error was up to four times that of repeating
+  yesterday, and about the same as it afterwards.
+- Each input is now scaled by no less than its usual spread in training.
+- CNN, LSTM and GRU forecasts are not changed by this.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-model-inputs.md)
+
+**Forecasts made with Log transform on are no longer too low.**
+
+- With **Log transform** on, a model forecasts a typical reading, which is
+  below the average whenever readings scatter. Forecasts, and the totals
+  summed from them, were up to 36% low in tests.
+- This affected only experiments with `log_transform: true`, with every
+  model.
+- The forecast is now scaled so that, over the model's training data, it
+  totals what was measured. Its shape does not change.
+- MAE can rise a little, because the forecast now aims at the average and
+  not at the typical reading.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-model-inputs.md)
+
+**Recency half-life applies to the model that publishes your forecast.**
+
+- `recency_half_life_days` weighted recent readings in benchmarks only. The
+  production model was trained with every reading weighted the same, so the
+  setting never changed the published forecast.
+- This affected only experiments that set it above 0 (the default is 0).
+- Benchmarks, the production model and the holdout chart now use the same
+  weights.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-model-inputs.md)
+
+**The MAD outlier method no longer removes real peaks.**
+
+- With `outlier_method: mad`, a sensor that sits at a low background level
+  most of the time had nearly every peak cut down to just above that level.
+  In tests 31% to 78% of a month's total was removed from training, from
+  the scores and so from the forecast.
+- This affected only experiments that chose **MAD (robust)** in Settings.
+- MAD now never clips more than the default **Quantile** method would.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-model-inputs.md)
+
+**An energy counter subtracted from a power sensor is taken off in full.**
+
+- With `load_subtract`, a running total in kWh subtracted from a target in
+  kW took energy per interval away from average power. At 30-minute
+  intervals only half of the load was removed, and at 5 minutes a twelfth.
+- This affected only a running-total sensor subtracted from a target that
+  is not a running total, with no `scale` set.
+- The counter's use is now converted to average power first. An entry with
+  `scale` set is left exactly as it was.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-model-inputs.md)
+
+**XGBoost with the Tweedie loss forecasts at the same level after a restart.**
+
+- With `loss_fn: tweedie` or `dilate`, XGBoost's forecast changed level
+  when the app restarted and stayed there until the next retrain.
+- This affected only XGBoost with those loss settings.
+- The correction worked out at training is now saved with the model.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-model-inputs.md)
+
 ## 2.63.0
 
 ### Fixed

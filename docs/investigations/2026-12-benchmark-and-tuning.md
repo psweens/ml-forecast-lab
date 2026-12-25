@@ -49,7 +49,7 @@ python -m pytest tests/unit/test_audit_baselines.py tests/unit/test_audit_benchm
 
 ## TL;DR
 
-| Defect (live up to v2.61.0) | Observed | Fix |
+| Defect (live up to v2.60.0) | Observed | Fix |
 | --- | --- | --- |
 | The seasonal period was 48 steps at every interval | The "vs Seasonal Naive" reference looked back 12 h at 15 min and 2 days at hourly; its error was 14–53% above a true same-time-yesterday | One day in steps of `interval_minutes` unless a period is set for the model |
 | `seasonal_naive` and `daily_profile` looked back one step less than the period | Every forecast one interval early, two on the second day | The look-back is exactly one period |

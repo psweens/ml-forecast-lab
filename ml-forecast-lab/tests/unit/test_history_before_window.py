@@ -1,7 +1,7 @@
 """v2.62.0: backends that read the target from before their input window get
 it from the live grid, and the seasonal period is one day at any interval.
 
-Defects pinned (all live up to v2.61.0):
+Defects pinned (all live up to v2.60.0):
 - ``seasonal_naive``, ``daily_profile``, ``arima``, ``ets``, ``theta``,
   ``chronos_bolt`` and ``ttm`` joined the series tail stored at fit time to
   each inference window as though the two were contiguous. Hours after a
