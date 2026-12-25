@@ -6,7 +6,8 @@ and transformations into a single coherent set of functions.
 """
 
 import logging
-from typing import Any, Literal, Mapping, Optional, Sequence, Tuple
+from dataclasses import dataclass, field
+from typing import Any, List, Literal, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -444,6 +445,299 @@ def cumulative_to_interval(
     return diffs_adj.astype('float64')
 
 
+# v2.63.0: a daily counter (source_is_cumulative + reset_daily) that has
+# held a nonzero reading past local midnight is stuck, not quiet, but only if
+# its own history shows that no change after midnight cannot be explained by
+# no use. Two conditions, both on the recorder's own rows:
+# - Activity: the counter changes throughout the day. Over the complete local
+#   days in the window that hold at least one change, the share of local
+#   clock hours holding a change (a reading that differs from the one before;
+#   same-value rewrites are not changes) has a median of at least
+#   DAILY_RESET_ACTIVE_HOURS_SHARE, over at least DAILY_RESET_MIN_MIDNIGHTS
+#   such days. A counter that changes only with use (hot water, EV, boiler)
+#   never passes, whichever way it reports its reset and whichever midnight
+#   it resets at, so it keeps the carried zero use. A day with no change at
+#   all is left out: it is an outage or a day of no use, and says nothing
+#   about how the counter reports when it is alive (counted in, a long
+#   outage would hide itself).
+# - Punctuality: a midnight is "on time" when the counter changed (reset or
+#   rose) within DAILY_RESET_ON_TIME_MINUTES of it (or one grid interval, if
+#   longer); at least DAILY_RESET_MIN_MIDNIGHTS midnights are judged and
+#   DAILY_RESET_ON_TIME_SHARE of them are on time. v2.63.0 final review: a
+#   midnight is judged only when the counter also changed within that limit
+#   before it, so an outage or idle stretch that began earlier is no
+#   evidence either way (a long outage does not hide itself by making the
+#   counter look lazy, and repeated overnight outages do not switch the
+#   check off), and a reset to about zero within the limit before it (a
+#   device clock running fast) is that midnight's reset, on time. Late
+#   midnights that end at the same change are counted once.
+# Fixed constants, not config knobs.
+DAILY_RESET_ON_TIME_MINUTES = 60
+DAILY_RESET_MIN_MIDNIGHTS = 3
+DAILY_RESET_ON_TIME_SHARE = 0.8
+DAILY_RESET_ACTIVE_HOURS_SHARE = 0.9
+# A reading this close to zero needs no reset, so holding it is fine.
+_STUCK_ZERO_TOL = 1e-9
+
+
+@dataclass
+class StuckCounterReport:
+    """What ``find_stuck_daily_counter`` found.
+
+    ``active_hours_share`` is the median, over ``active_days`` complete local
+    days holding at least one change, of the share of the day's local clock
+    hours holding a change (None with no such day). ``latency`` is how soon
+    after local midnight the counter normally changes, or None when it is
+    not shown to change throughout the day and promptly after midnight (too
+    few days or midnights, too few active hours, or too many late
+    midnights); then ``spans`` is empty. ``spans`` are ``(start, end)`` in
+    naive UTC, merged: ``start`` is the reading at which the counter last
+    changed before the stall, ``end`` the reading that ended it (None: still
+    stuck at ``now``). ``open_since`` / ``held_value`` / ``open_midnight``
+    describe that open span, if any: when the counter last changed, the
+    reading it holds, and the first local midnight it missed.
+    """
+
+    latency: Optional[pd.Timedelta] = None
+    spans: List[Tuple[pd.Timestamp, Optional[pd.Timestamp]]] = field(default_factory=list)
+    judged: int = 0
+    on_time: int = 0
+    open_since: Optional[pd.Timestamp] = None
+    held_value: Optional[float] = None
+    open_midnight: Optional[pd.Timestamp] = None
+    active_hours_share: Optional[float] = None
+    active_days: int = 0
+
+
+def _same_reading(a: float, b: float) -> bool:
+    return abs(a - b) <= 1e-9 * max(1.0, abs(b))
+
+
+def _local_midnights_utc(first: pd.Timestamp, last: pd.Timestamp, tz) -> pd.DatetimeIndex:
+    """The first instant of every local calendar day in ``(first, last]``,
+    as naive UTC. A midnight that does not exist (clocks go forward at
+    00:00) is the first instant of that date; an ambiguous one is the
+    earlier of the two."""
+    lo = first.tz_localize("UTC").tz_convert(tz).date()
+    hi = last.tz_localize("UTC").tz_convert(tz).date()
+    days = pd.date_range(lo, hi, freq="D")
+    out = []
+    for d in days:
+        m = pd.Timestamp(d).tz_localize(
+            tz, nonexistent="shift_forward", ambiguous=True,
+        ).tz_convert("UTC").tz_localize(None)
+        if first < m <= last:
+            out.append(m)
+    return pd.DatetimeIndex(out)
+
+
+def _active_hour_shares(change_times: np.ndarray, midnights: pd.DatetimeIndex,
+                        tz) -> List[float]:
+    """Per complete local day (between consecutive ``midnights``) holding at
+    least one change, the share of its local clock hours holding a change.
+
+    v2.63.0. Hours are real local clock hours: a change's hour is the UTC
+    instant its local wall-clock hour started, so the repeated hour of an
+    autumn clock change counts twice and a day has 23, 24 or 25 of them.
+    """
+    if len(change_times) == 0 or len(midnights) < 2:
+        return []
+    utc = pd.DatetimeIndex(change_times)
+    wall = utc.tz_localize("UTC").tz_convert(tz).tz_localize(None)
+    offset = wall - utc
+    hours = np.unique((wall.floor("h") - offset).to_numpy())
+    m = midnights.to_numpy()
+    lo = np.searchsorted(hours, m[:-1], side="left")
+    hi = np.searchsorted(hours, m[1:], side="left")
+    n_hours = np.maximum(
+        np.rint((m[1:] - m[:-1]) / np.timedelta64(1, "h")), 1.0)
+    counts = hi - lo
+    keep = counts > 0
+    return [float(x) for x in np.minimum(counts[keep] / n_hours[keep], 1.0)]
+
+
+def find_stuck_daily_counter(
+    ds,
+    values,
+    tz,
+    interval_minutes: int,
+    now,
+    live_value: Optional[float] = None,
+) -> StuckCounterReport:
+    """Spans in which a daily-reset counter was stuck rather than quiet.
+
+    v2.63.0. HA records a state only when it changes, so a counter that logs
+    nothing for hours is normally just idle, and the fetch path carries its
+    last reading forward. A ``reset_daily`` counter holding a nonzero
+    reading past local midnight is different when the counter changes
+    throughout the day and normally soon after midnight: then no change
+    cannot be explained by no use, so it has stopped reporting, and the
+    readings it held are not zero use. A counter that changes only with use
+    (hot-water, EV and boiler meters, however they report their reset) fails
+    the activity condition, so nothing is returned for it.
+
+    ``ds`` are the recorder's reading times as naive UTC (the carry-forward
+    synthetics must not be included), ``values`` the readings, ``tz`` the
+    local zone whose midnight is judged, ``now`` naive UTC. ``live_value``
+    is HA's current state when the caller read it: if it differs from the
+    held reading, the counter has moved and the recorder has not caught up,
+    so the current stretch is not reported as stuck.
+
+    Activity: see ``DAILY_RESET_ACTIVE_HOURS_SHARE``. Punctuality: for each
+    local midnight M after the first reading, with v0 the last reading
+    before M and L the on-time limit, its change is the first reading at or
+    after M that differs from v0. M is judged only when the counter changed
+    within L before M (v2.63.0 final review), and is then on time when its
+    change came within L after M; late midnights sharing one change count
+    as one. A counter at zero (|v0| <= 1e-9) is skipped, unless it dropped
+    to zero within L before M: that is M's reset recorded early, judged on
+    time with a delay of 0. Given an active, punctual counter, with
+    ``latency`` the latest on-time delay, every M with a nonzero v0 (judged
+    or not) is missed when there is no change by M + latency + one
+    interval. Its span runs from the first reading of the run holding v0
+    (when the counter last changed, so the stall's hours before midnight
+    are in it) to the change, or is open when there is none yet (and
+    ``now`` is past that deadline).
+    """
+    report = StuckCounterReport()
+    ts = pd.to_datetime(pd.Series(ds)).reset_index(drop=True)
+    if getattr(ts.dt, "tz", None) is not None:
+        ts = ts.dt.tz_convert("UTC").dt.tz_localize(None)
+    vals = pd.to_numeric(pd.Series(values), errors="coerce").reset_index(drop=True)
+    keep = ts.notna() & vals.notna()
+    order = np.argsort(ts[keep].to_numpy(), kind="stable")
+    t = ts[keep].to_numpy()[order]
+    v = vals[keep].to_numpy(dtype="float64")[order]
+    if len(t) < 2:
+        return report
+    now_ts = pd.Timestamp(now)
+    if now_ts.tzinfo is not None:
+        now_ts = now_ts.tz_convert("UTC").tz_localize(None)
+    step = pd.Timedelta(minutes=int(interval_minutes))
+
+    # Run-length bookkeeping: change_at holds every index whose reading
+    # differs from the one before it, so the first change after row i is
+    # change_at[searchsorted(change_at, i, 'right')] and the run holding
+    # row i starts at the change before that one (or at row 0).
+    diff = np.abs(np.diff(v)) > 1e-9 * np.maximum(1.0, np.abs(v[:-1]))
+    change_at = np.flatnonzero(diff) + 1
+
+    midnights = _local_midnights_utc(pd.Timestamp(t[0]), now_ts, tz)
+    shares = _active_hour_shares(t[change_at], midnights, tz)
+    report.active_days = len(shares)
+    if shares:
+        report.active_hours_share = float(np.median(shares))
+
+    limit = max(pd.Timedelta(minutes=DAILY_RESET_ON_TIME_MINUTES), step)
+    # (M, v0, start of the run holding v0, change time or None, judged):
+    # every midnight with a nonzero v0 is checked for a miss; ``judged``
+    # says whether it also counts for punctuality.
+    rows = []
+    early = 0  # midnights whose reset came within the limit before them
+    for m in midnights:
+        k = int(np.searchsorted(t, m.to_datetime64(), side="left"))
+        if k == 0:
+            continue
+        v0 = float(v[k - 1])
+        c = int(np.searchsorted(change_at, k - 1, side="right"))
+        # v2.63.0 final review: judged only when the counter changed within
+        # the on-time limit before M. A counter already quiet then was in an
+        # outage or idle, which says nothing about how it reports its reset;
+        # counted, three overnight outages in a 14-day window switched the
+        # check off.
+        last_change = t[change_at[c - 1]] if c > 0 else None
+        active = last_change is not None and (
+            m - pd.Timestamp(last_change) <= limit)
+        if abs(v0) <= _STUCK_ZERO_TOL:
+            # v2.63.0 final review: a drop to about zero within the limit
+            # before M is that midnight's reset recorded early (a device
+            # clock running fast), judged and on time; skipping it skipped
+            # every midnight of such a counter. Holding 0 across M with no
+            # such drop is the idle case and is still skipped.
+            if active and float(v[change_at[c - 1] - 1]) > _STUCK_ZERO_TOL:
+                early += 1
+            continue
+        change = pd.Timestamp(t[change_at[c]]) if c < len(change_at) else None
+        run_start = pd.Timestamp(last_change if c > 0 else t[0])
+        rows.append((m, v0, run_start, change, active))
+
+    on_time = [ch - m for m, _, _, ch, j in rows
+               if j and ch is not None and ch - m <= limit]
+    on_time += [pd.Timedelta(0)] * early
+    late = {ch for m, _, _, ch, j in rows if j and ch is not None and ch - m > limit}
+    judged = len(on_time) + len(late)
+    report.judged, report.on_time = judged, len(on_time)
+    if (report.active_days < DAILY_RESET_MIN_MIDNIGHTS
+            or report.active_hours_share < DAILY_RESET_ACTIVE_HOURS_SHARE):
+        return report
+    if (judged < DAILY_RESET_MIN_MIDNIGHTS
+            or len(on_time) < DAILY_RESET_ON_TIME_SHARE * judged):
+        return report
+    report.latency = max(on_time)
+
+    spans = []
+    for m, v0, run_start, change, _ in rows:
+        deadline = m + report.latency + step
+        if change is not None:
+            if change > deadline:
+                spans.append((run_start, change, v0, m))
+        elif now_ts > deadline and (
+                live_value is None or _same_reading(float(live_value), v0)):
+            spans.append((run_start, None, v0, m))
+
+    merged: list = []
+    for start, end, v0, m in sorted(spans, key=lambda x: (x[0], x[3])):
+        if merged:
+            p_start, p_end, p_v0, p_m = merged[-1]
+            if p_end is None or start < p_end:
+                new_end = None if (p_end is None or end is None) else max(p_end, end)
+                merged[-1] = (p_start, new_end, p_v0, p_m)
+                continue
+        merged.append((start, end, v0, m))
+    report.spans = [(s0, e0) for s0, e0, _, _ in merged]
+    for s0, e0, v0, m in merged:
+        if e0 is None:
+            report.open_since, report.held_value = s0, v0
+            report.open_midnight = m
+    return report
+
+
+def mask_stuck_spans(
+    series: pd.Series,
+    spans: Sequence[Tuple[pd.Timestamp, Optional[pd.Timestamp]]],
+    freq: str,
+) -> Tuple[pd.Series, List[int]]:
+    """Set the grid bins inside each stuck span to NaN (unmeasured).
+
+    v2.63.0. ``series`` is the resampled grid of interval use, each bin
+    ``[b, b + freq)`` holding the readings recorded in it (left-closed, as
+    ``resample_to_grid``; a reading exactly on a boundary is in the bin it
+    starts). For a span ``(start, end)`` the bin holding ``start`` (the
+    counter's last change before the stall) keeps its value, and every bin
+    after it is masked up to and including the bin holding ``end``: that
+    recovery reading carries the stall's use as one interval's, so it is not
+    a measured label either. The bin after it is kept. An open span masks
+    every bin after the one holding ``start``. Returns the series and the
+    bins masked per span.
+    """
+    if not spans or series.empty:
+        return series, [0 for _ in spans]
+    out = series.copy()
+    idx = out.index
+    pos = np.arange(len(idx))
+    counts = []
+    for start, end in spans:
+        # Position of the bin holding a reading: the last bin start <= it.
+        first = int(idx.searchsorted(pd.Timestamp(start), side="right")) - 1
+        mask = pos > first
+        if end is not None:
+            last = int(idx.searchsorted(pd.Timestamp(end), side="right")) - 1
+            mask &= pos <= last
+        counts.append(int(mask.sum()))
+        out[mask] = np.nan
+    return out, counts
+
+
 def resample_to_grid(
     series: pd.Series,
     freq: str,
@@ -761,6 +1055,8 @@ def apply_load_subtract(
     load: pd.Series,
     subtracts: Sequence[Tuple[Mapping[str, Any], pd.Series]],
     carry_deficit_days: Optional[Sequence] = None,
+    *,
+    quiet: bool = False,
 ) -> Tuple[pd.Series, dict]:
     """Subtract one or more sensor signals from a load series, robustly.
 
@@ -822,6 +1118,12 @@ def apply_load_subtract(
         are returned as NaN (see the negative-clip item above). Meaningful
         for per-interval energy, so callers pass it for cumulative sources.
         None (default) clips each row at zero.
+    quiet : bool, default False
+        v2.63.0: log nothing. For a run whose result is not the series the
+        caller keeps (today's net use from the series before stuck-span
+        masking): its below-zero and unmeasured-day lines would describe
+        days the kept series treats otherwise. The result and the audit are
+        unchanged.
 
     Returns
     -------
@@ -1118,7 +1420,7 @@ def apply_load_subtract(
     n_rows = len(adjusted)
     clipped_pct = (100.0 * n_clipped / n_rows) if n_rows else 0.0
 
-    if n_clipped > 0:
+    if n_clipped > 0 and not quiet:
         # Noise band is usually < 1%. 5% is the warn threshold — any higher
         # almost certainly means a miscalibrated subtract rather than jitter.
         log = logger.warning if clipped_pct > 5.0 else logger.info
@@ -1140,7 +1442,7 @@ def apply_load_subtract(
     unmeasured_rows = int(
         adjusted.isna().sum() - kept_load.isna().sum()
     ) if unmeasured_days else 0
-    if unmeasured_days:
+    if unmeasured_days and not quiet:
         logger.warning(
             "load_subtract: %d day(s) treated as unmeasured because the "
             "subtracted sensors recorded clearly more than the parent "

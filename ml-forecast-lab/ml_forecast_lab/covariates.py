@@ -121,6 +121,8 @@ class CovariateResolver:
         self.retention_provider = retention_provider
         # Per table, the oldest window start already requested from HA in
         # this process. See the backfill note in `_fetch_raw_history`.
+        # v2.63.0: the target fetch keeps its bare entity table here too
+        # (`window_needs_backfill` / `note_window_fetched`).
         self._backfill_horizon: dict = {}
         logger.info(f"CovariateResolver initialised with {len(self.covariate_configs)} covariates")
 
@@ -379,6 +381,134 @@ class CovariateResolver:
             )
             return fallback
 
+    def window_needs_backfill(
+        self, table: Optional[str], cached: pd.DataFrame,
+        start_naive: pd.Timestamp, freq: str,
+    ) -> bool:
+        """Should a fetch of ``table`` ask HA for the whole window?
+
+        True when the ``cached`` rows do not reach back to ``start_naive``
+        (one ``freq`` of slack) and this process has not already asked HA
+        for a window reaching that far. See the backfill note in
+        ``_fetch_raw_history``.
+
+        v2.63.0: public so the target fetch in
+        ``main._fetch_and_preprocess`` shares this per-table bookkeeping.
+        The bare entity table is written by the target and by
+        ``load_subtract``, and a role that reads it after another role
+        cached a shorter window must backfill once, not inherit the
+        shorter window. A covariate passes its in-window rows, as before.
+        The target and ``load_subtract`` pass rows that include what the
+        table holds before ``start_naive`` (the target its whole table,
+        ``load_subtract`` its newest earlier row placed at the start), so
+        a sensor that was quiet at the window start, whose cache reaches
+        far past it, is not fetched whole after every restart.
+        """
+        if table is None:
+            return False
+        horizon = self._backfill_horizon.get(table)
+        if horizon is not None and horizon <= start_naive:
+            return False
+        return not _covariate_window_is_covered(cached, start_naive, freq)
+
+    def note_window_fetched(
+        self, table: str, start_naive: pd.Timestamp,
+    ) -> None:
+        """Record that HA answered a full-window fetch of ``table`` from
+        ``start_naive``. Call only once the fetch has returned: an HA
+        timeout must not burn the one backfill (see ``_fetch_raw_history``).
+        """
+        horizon = self._backfill_horizon.get(table)
+        self._backfill_horizon[table] = (
+            start_naive if horizon is None else min(horizon, start_naive)
+        )
+
+    async def fetch_entity_history(
+        self,
+        entity_id: str,
+        start: datetime,
+        end: datetime,
+        *,
+        table: str,
+        freq: str = "30min",
+        label: str = "Entity",
+    ) -> tuple[pd.DataFrame, Optional[str]]:
+        """Raw ``[ds, value]`` state history of ``entity_id`` in
+        ``[start, end]``, cached in ``table``.
+
+        v2.63.0: the covariate cache (cache-then-delta fetch, one-time
+        backfill of a widened window, shared retention, worker-thread DB
+        calls) for callers that cache an entity under a table of their
+        own — ``load_subtract`` sensors, in the bare entity table the
+        target uses, so their history outlives HA's recorder like the
+        target's does.
+
+        Returns ``(frame, shortfall)``: ``ds`` is tz-naive UTC, as
+        ``_fetch_raw_history`` returns it; ``shortfall`` is None when the
+        fetch was complete, otherwise why only the cached rows were served,
+        so the frame may stop before ``end``: HA's error text, or why an
+        empty answer was not taken as a quiet sensor. With no cached rows an
+        HA error raises. Without a ``history_db`` this is a plain
+        full-window fetch and ``table`` is unused. ``label`` names the
+        entity's role in the log lines.
+        """
+        outcome: dict = {}
+        df = await self._fetch_raw_history(
+            entity_id, start, end, None, freq,
+            table=table, outcome=outcome, label=label,
+        )
+        if (
+            not df.empty
+            and hasattr(df["ds"].dtype, "tz")
+            and df["ds"].dt.tz is not None
+        ):
+            df["ds"] = df["ds"].dt.tz_localize(None)
+        if outcome.get("complete", True):
+            return df, None
+        return df, outcome.get("reason") or "only cached rows were served"
+
+    async def _empty_answer_shortfall(
+        self, entity_id: str, cached: pd.DataFrame, label: str,
+    ) -> Optional[str]:
+        """Why HA's empty answer for a cached entity is not a quiet sensor,
+        or None when it is.
+
+        v2.63.0: the history request asks for the state at its start time
+        (no ``skip_initial_state``), but HA's recorder can only return a
+        row it still holds, and its purge keeps no last state per entity.
+        So an empty answer comes from a sensor that has not changed within
+        the recorder's retention (nothing new to fetch) as well as from one
+        that was renamed, removed or excluded from the recorder. The live
+        state tells them apart: a quiet sensor still shows the last
+        recorded value. A missing state, or one that has moved on, means
+        the history is not coming. ``get_state`` is recorded by replay
+        bundles, so this stays replayable.
+        """
+        last = cached.sort_values("ds").iloc[-1]
+        last_ts = last["ds"]
+        recorded = None if pd.isna(last["value"]) else float(last["value"])
+        try:
+            live_raw = await self.iface.get_state(entity_id, default=None)
+        except Exception as e:
+            logger.debug(f"{label} live state read failed for {entity_id}: {e}")
+            live_raw = None
+        if live_raw is not None and state_to_float(live_raw) == recorded:
+            logger.debug(
+                f"{label} history for {entity_id}: no rows after {last_ts}; "
+                f"its state is still the last cached value."
+            )
+            return None
+        what = (
+            "HA has no state for it" if live_raw is None
+            else f"its state is now {live_raw!r}, not the last recorded {recorded}"
+        )
+        logger.warning(
+            f"{label} history for {entity_id}: HA returned no rows after "
+            f"{last_ts} and {what} — renamed, removed or not recorded? "
+            f"Using {len(cached)} cached observations up to {last_ts}."
+        )
+        return f"HA returned no history after {last_ts} and {what}"
+
     async def _fetch_raw_history(
         self,
         entity_id: str,
@@ -386,6 +516,10 @@ class CovariateResolver:
         end: datetime,
         attribute_key: Optional[str],
         freq: str = "30min",
+        *,
+        table: Optional[str] = None,
+        outcome: Optional[dict] = None,
+        label: str = "Covariate",
     ) -> pd.DataFrame:
         """Return raw ``[ds, value]`` observations in ``[start, end]``.
 
@@ -423,6 +557,17 @@ class CovariateResolver:
         holding, and ``get_history`` is an unbounded ``SELECT`` — inline,
         that would block the event loop once per covariate per cycle
         (the same audit F9 reasoning the target path carries).
+
+        v2.63.0, for ``fetch_entity_history``: ``table`` replaces the
+        ``cov_`` cache table; ``outcome``, when given, gets ``complete`` —
+        False when only the cached rows were served, because HA failed or
+        because HA returned nothing and the live state says the entity is
+        gone (``_empty_answer_shortfall``) — and ``reason``; and ``label``
+        replaces "Covariate" in the log lines. With the defaults the
+        covariate path is unchanged. With ``outcome``, the newest cached row
+        before ``start`` goes in at ``start`` when the in-window rows start
+        later, as HA's start-time state does in a full-window answer, so a
+        delta fetch gives the series a full-window fetch gives.
         """
         include_attrs = attribute_key is not None
 
@@ -439,19 +584,40 @@ class CovariateResolver:
 
         # --- Read cache (rows within the requested window) ---
         cached = pd.DataFrame(columns=["ds", "value"])
-        table: Optional[str] = None
+        table_override, table = table, None
         try:
-            table = self._cov_cache_table(entity_id, attribute_key)
+            table = (
+                table_override if table_override is not None
+                else self._cov_cache_table(entity_id, attribute_key)
+            )
             c = await asyncio.to_thread(
                 self.history_db.get_history, table,
             )  # columns [ds, y]
             if not c.empty:
                 c = c.rename(columns={"y": "value"})
+                before = c[c["ds"] < start_naive]
                 c = c[c["ds"] >= start_naive]
                 if len(c) > 0:
                     cached = c[["ds", "value"]]
+                # v2.63.0, outcome path only: HA's full-window answer opens
+                # with the state at `start`, stamped at `start`; a delta
+                # answer does not. The newest cached row before `start` is
+                # that state, so it goes in at `start` (not persisted): a
+                # sensor quiet since before the window keeps its value from
+                # the start instead of a leading gap, and its cache counts
+                # as reaching `start` in the backfill check below. With no
+                # in-window rows the full-window fetch asks HA, as before.
+                if (
+                    outcome is not None and len(cached) > 0 and len(before) > 0
+                    and cached["ds"].min() > start_naive
+                ):
+                    state = pd.DataFrame({
+                        "ds": [start_naive],
+                        "value": [before.loc[before["ds"].idxmax(), "value"]],
+                    })
+                    cached = pd.concat([state, cached], ignore_index=True)
         except Exception as e:  # pragma: no cover - defensive
-            logger.debug(f"Covariate cache read failed for {entity_id}: {e}")
+            logger.debug(f"{label} cache read failed for {entity_id}: {e}")
             cached = pd.DataFrame(columns=["ds", "value"])
 
         # --- Determine the delta fetch start ---
@@ -466,20 +632,18 @@ class CovariateResolver:
         # re-fetch its whole window every single cycle.
         # `_covariate_window_is_covered` allows one resample interval of
         # slack, since the oldest cached row rarely lands exactly on
-        # `start`.
-        horizon = self._backfill_horizon.get(table) if table else None
-        already_attempted = horizon is not None and horizon <= start_naive
-        needs_backfill = (
-            table is not None
-            and not already_attempted
-            and not _covariate_window_is_covered(cached, start_naive, freq)
+        # `start`. v2.63.0: the check and the bookkeeping are
+        # `window_needs_backfill` / `note_window_fetched`, shared with the
+        # target fetch.
+        needs_backfill = self.window_needs_backfill(
+            table, cached, start_naive, freq,
         )
         full_window_fetch = len(cached) == 0 or needs_backfill
         if full_window_fetch:
             fetch_start = start
             if needs_backfill and len(cached) > 0:
                 logger.info(
-                    f"Covariate cache for {entity_id} starts inside the "
+                    f"{label} cache for {entity_id} starts inside the "
                     f"requested window — fetching the full window once to "
                     f"backfill, then resuming delta fetches."
                 )
@@ -503,10 +667,13 @@ class CovariateResolver:
             # HA did not return is masked, imputed and flagged downstream
             # like any other gap. The backfill horizon is not recorded.
             logger.warning(
-                f"Covariate history fetch failed for {entity_id} ({e}); "
+                f"{label} history fetch failed for {entity_id} ({e}); "
                 f"using {len(cached)} cached observations up to "
                 f"{cached['ds'].max()}."
             )
+            if outcome is not None:
+                outcome["complete"] = False
+                outcome["reason"] = str(e)
             return cached.sort_values("ds").reset_index(drop=True)
         # Record the horizon only once the fetch has actually returned. HA
         # can time out on a two-year window, and marking the attempt up
@@ -514,9 +681,7 @@ class CovariateResolver:
         # moves forward every cycle), so a single 504 would cap the
         # covariate at its old window permanently.
         if table is not None and full_window_fetch:
-            self._backfill_horizon[table] = (
-                start_naive if horizon is None else min(horizon, start_naive)
-            )
+            self.note_window_fetched(table, start_naive)
         new_df = normalise_history(raw, attribute_key=attribute_key)
         if (
             not new_df.empty
@@ -524,6 +689,16 @@ class CovariateResolver:
             and new_df["ds"].dt.tz is not None
         ):
             new_df["ds"] = new_df["ds"].dt.tz_localize(None)
+        # v2.63.0: with a warm cache an empty answer is either a quiet
+        # sensor or a gone one; only the outcome path tells them apart, so
+        # a covariate's requests are unchanged.
+        if outcome is not None and len(cached) > 0 and new_df.empty:
+            shortfall = await self._empty_answer_shortfall(
+                entity_id, cached, label,
+            )
+            if shortfall is not None:
+                outcome["complete"] = False
+                outcome["reason"] = shortfall
 
         # --- Persist new rows + prune the rolling window ---
         if table is not None:
@@ -539,7 +714,7 @@ class CovariateResolver:
                     self.history_db.cleanup, table, oldest,
                 )
             except Exception as e:  # pragma: no cover - defensive
-                logger.debug(f"Covariate cache write failed for {entity_id}: {e}")
+                logger.debug(f"{label} cache write failed for {entity_id}: {e}")
 
         # --- Merge cached + delta ---
         if len(cached) > 0 and not new_df.empty:

@@ -2247,29 +2247,48 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
 
     @app.post("/experiment/{name}/stop-training")
     async def stop_training(name: str):
-        """Stop a running training/tuning task, or remove from queue."""
-        if name not in app.state.appstate.experiment_statuses:
+        """Stop an experiment's running jobs, or remove it from the queue.
+
+        v2.63.0: an experiment can be running and queued at once: queued
+        while idle, then a scheduled lab benchmark of it started. Its card
+        shows Stop Training (running wins over queued), so the click now
+        stops the running jobs and drops the queue entry; it used to drop
+        the entry only, report success and leave the benchmark running.
+        Queued but not running, the card shows Queued (#n) and the click
+        only takes it out of the queue.
+        """
+        appstate = app.state.appstate
+        if name not in appstate.experiment_statuses:
             raise HTTPException(status_code=404, detail="Experiment not found")
 
-        # Check if experiment is queued (not yet started)
-        if app.state.appstate.remove_from_queue(name):
+        running = appstate.is_benchmark_running(name)
+        # Dequeue before stopping, so the queue processor cannot start this
+        # entry while the callback awaits the jobs it cancelled.
+        was_queued = appstate.remove_from_queue(name)
+        if was_queued:
             logger.info(f"Removed {name} from training queue")
-            return JSONResponse(content={"success": True, "was_queued": True})
+            if not running:
+                return JSONResponse(content={"success": True, "was_queued": True})
+        queued = {"was_queued": True} if was_queued else {}
 
-        cb = app.state.appstate.stop_training_callback
+        cb = appstate.stop_training_callback
         if not cb:
-            return JSONResponse(content={"success": False, "error": "Stop not available"})
+            return JSONResponse(content={
+                "success": False, "error": "Stop not available", **queued,
+            })
 
         try:
             stopped = await cb(name)
-            if stopped:
-                logger.info(f"Stopped training for {name}")
-                return JSONResponse(content={"success": True})
-            else:
-                return JSONResponse(content={"success": False, "error": "No running task for this experiment"})
         except Exception as e:
             logger.error(f"Failed to stop training for {name}: {e}", exc_info=True)
-            return JSONResponse(content={"success": False, "error": _safe_error(e)})
+            return JSONResponse(content={
+                "success": False, "error": _safe_error(e), **queued,
+            })
+        if stopped:
+            logger.info(f"Stopped training for {name}")
+        if stopped or was_queued:
+            return JSONResponse(content={"success": True, **queued})
+        return JSONResponse(content={"success": False, "error": "No running task for this experiment"})
 
     @app.post("/experiment/{name}/retrain")
     async def retrain_experiment(name: str):

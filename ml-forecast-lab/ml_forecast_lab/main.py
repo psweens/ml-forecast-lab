@@ -583,12 +583,111 @@ def _seed_lag_buffer(grid_y, fallback, last_ts, n_values: int):
         values = [float(v) for v in np.asarray(fallback)[-n_values:]]
         return values, [False] * len(values)
 
-    tail = grid_y.loc[:last_ts].iloc[-n_values:]
-    filled, imputed = causal_impute(tail)
+    prior = grid_y.loc[:last_ts]
+    tail = prior.iloc[-n_values:]
+    if not tail.isna().any():
+        # A measured buffer is returned as read, so a gap-free grid (and
+        # one whose gaps all lie before the buffer) is bit-identical.
+        return [float(v) for v in tail.to_numpy()], [False] * len(tail)
+    # v2.63.0: imputed over the whole prior grid, not the buffer alone,
+    # which filled a 49-96-bin unmeasured tail from the few readings left
+    # in it (one stretch of the day, two days back) and a buffer opening
+    # in a gap from a later reading. The whole-grid causal median is what
+    # training imputed each lag column with (y_lag_k at row t is the
+    # median of y before t-k) and what the neural window frame reads,
+    # whatever share of the buffer a gap covers.
+    filled, imputed = causal_impute(prior)
+    filled, imputed = filled.iloc[-n_values:], imputed.iloc[-n_values:]
     return (
         [float(v) for v in filled.to_numpy()],
         [bool(v) for v in imputed.to_numpy()],
     )
+
+
+def _forecast_anchor(combined, grid_index, window_frame):
+    """Where a forecast starts, and the frame its held values are read from.
+
+    Returns ``(last_ts, anchor_frame)``: the forecast's first step is
+    ``last_ts + interval``, and the "last observed" covariate values and
+    covariate indicators carried across the horizon are
+    ``anchor_frame[c].iloc[-1]``.
+
+    v2.63.0: the end of the fresh grid when it runs past the last
+    supervised row. Rows whose label is unmeasured leave the supervised
+    frame, so when the newest rows have none — a stuck daily counter
+    masked since midnight, a subtracted sensor that stopped under
+    ``on_missing: drop`` — anchoring on ``combined.index[-1]`` published a
+    forecast that started hours or days in the past and did not move. The
+    tail is missing labels, not missing time: the lag buffer
+    (``_seed_lag_buffer``) and the neural window are built across it,
+    imputed as for an outage inside the history (flagged through
+    ``y_missing`` only when the model was fitted with it), and the held
+    values come from the window frame's row at the grid end (imputed
+    complete grid, same columns as ``combined``; its covariate indicators
+    on the tail from ``_flag_imputed_tail_covariates``).
+
+    ``grid_index`` / ``window_frame`` are None on the cached-frame
+    fallback, which keeps its last supervised row. A grid that ends at a
+    labelled row returns ``(combined.index[-1], combined)`` unchanged, so
+    a gap-free experiment is bit-identical.
+    """
+    last_ts = combined.index[-1]
+    if grid_index is None or window_frame is None or len(grid_index) == 0:
+        return last_ts, combined
+    end = grid_index[-1]
+    if end <= last_ts or len(window_frame) == 0 or window_frame.index[-1] != end:
+        return last_ts, combined
+    return end, window_frame
+
+
+def _flag_imputed_tail_covariates(window_frame, last_supervised, grid, indicators):
+    """The window frame, its pinned covariate indicators raised on the rows
+    after the last supervised row wherever the covariate was missing there.
+
+    ``grid`` is the fresh grid before imputation (``_fetch_and_preprocess``'s
+    frame) and ``indicators`` maps each pinned indicator to its covariate
+    (``_pinned_indicator_map``).
+
+    v2.63.0: resolve_missingness gives an indicator a window-frame column
+    from its covariate's mask only when the covariate was imputed on a
+    supervised row; any other pinned indicator is zero on every row. Once
+    the forecast is anchored past the last supervised row
+    (``_forecast_anchor``), the held covariate values and the neural
+    window's tail are read from rows that are not supervised, so a
+    covariate imputed only there (it stopped with the target's labels,
+    and the gap the model was fitted with has slid into the warm-up) was
+    held imputed and flagged measured. On those rows the indicator is now
+    1 where the covariate was missing, or where the window frame already
+    said 1. Inference only: training windows are built from the frame
+    resolve_missingness returned, never from this one, and rows up to the
+    last supervised row are left alone. Returns ``window_frame`` itself
+    when nothing changes (a grid ending at a labelled row, or a tail whose
+    covariates were all measured), so those forecasts are bit-identical.
+    """
+    if (window_frame is None or grid is None or not indicators
+            or len(window_frame) == 0):
+        return window_frame
+    tail = np.asarray(window_frame.index > last_supervised)
+    if not tail.any():
+        return window_frame
+    tail_index = window_frame.index[tail]
+    out = None
+    for name, base in indicators.items():
+        # A pinned name that is a data column of its own keeps its values,
+        # as resolve_missingness leaves it.
+        if (name not in window_frame.columns or name in grid.columns
+                or base not in grid.columns):
+            continue
+        was_missing = grid[base].reindex(tail_index).isna().to_numpy()
+        flags = window_frame[name].to_numpy(dtype=np.float32, copy=True)
+        raise_ = was_missing & (flags[tail] < 1.0)
+        if not raise_.any():
+            continue
+        flags[np.flatnonzero(tail)[raise_]] = 1.0
+        if out is None:
+            out = window_frame.copy()
+        out[name] = flags
+    return window_frame if out is None else out
 
 
 def _computed_source_columns(exp_cfg) -> frozenset:
@@ -1670,7 +1769,10 @@ class CachedForecast:
     ``diag`` carries the model's inputs and raw output for the replay tool:
     ``path`` (``neural``/``tree``), ``model_output``, ``future_covariates``,
     and ``window``/``steps_tick``/``channel_names`` (neural) or ``X_rows``
-    (tree, one feature row per recursive step).
+    (tree, one feature row per recursive step). ``last_ts`` is the anchor:
+    ``ds_future`` starts one interval after it. v2.63.0: the end of the
+    fresh grid, measured or not (``_forecast_anchor``); the last row of the
+    cached training frame when the fresh fetch failed.
     """
 
     status: str
@@ -1790,6 +1892,12 @@ class MLForecastLabApp:
         # from the latest fetch. Seeds the cumulative sensor, which the raw
         # target's reading would seed with the subtracted loads included.
         self._net_today: Dict[str, dict] = {}
+        # v2.63.0: per experiment whose daily-reset target is stuck now (it
+        # has held a nonzero reading past local midnight although it
+        # normally changes soon after midnight), since when and the reading
+        # it holds. Set by _fetch_and_preprocess, read by the cumulative
+        # sensor's seed, which must not start today from yesterday's total.
+        self._stuck_daily_counter: Dict[str, dict] = {}
         # v2.55.0: per experiment, the newest bin written to its net-actuals
         # table this run. The first write of a run covers the whole fetched
         # window; later ones rewrite from two days before this bin, so a
@@ -1811,10 +1919,23 @@ class MLForecastLabApp:
         # Cooperative cancel flags for executor-thread training (audit
         # F10): task.cancel() can't interrupt a thread, so stop-training
         # also sets this event, which the epoch callbacks check.
-        self._cancel_events: Dict[str, threading.Event] = {}
+        # v2.63.0: one flag per run, paired with the task the run is in
+        # (_new_cancel_event), and Stop sets only the flags of the tasks
+        # it cancels. Keyed by experiment alone, Stop set the flag of
+        # whichever run had last created one, also one it left running.
+        self._cancel_events: Dict[str, list] = {}
+        # v2.63.0: the experiment's jobs started from the web UI (Retrain
+        # and the routes that retrain, tuning, Tune all, covariate
+        # analysis), task -> label, so Stop Training reaches them.
+        self._ui_jobs: Dict[str, Dict[asyncio.Task, str]] = {}
         # Sequential retrain queue — prevents parallel training
         self._retrain_queue: asyncio.Queue = asyncio.Queue()
         self._retrain_consumer_running = False
+        # v2.63.0: the entry _retrain_queue_consumer has taken off the
+        # queue and holds while it waits on _training_lock, as
+        # {"name", "stopped"}; Stop Training marks it stopped. A fresh
+        # dict per entry, so a mark never reaches a later retrain.
+        self._retrain_waiting: Optional[dict] = None
         # Global training lock — ensures only one training operation
         # (benchmark, retrain, tuning, or covariate analysis) runs at a
         # time across all code paths. v2.41.0 closed the gap where
@@ -2195,6 +2316,10 @@ class MLForecastLabApp:
 
             # Register covariate analysis callback
             async def _covariate_analysis_trigger(experiment_name: str, selected_model: str = "all"):
+                # v2.63.0: one of the experiment's jobs for Stop Training.
+                # Run Pipeline awaits this inside its own task, which Stop
+                # already reaches; registering that task again is harmless.
+                self._track_ui_job(experiment_name, "covariate analysis")
                 exp_cfg = None
                 for cfg in self.config.experiments:
                     if cfg.name == experiment_name:
@@ -2206,8 +2331,13 @@ class MLForecastLabApp:
                     # global training lock so it can't overlap a
                     # scheduled retrain or benchmark (audit F7).
                     async with self._training_lock:
+                        results = self.web_app.state.appstate.covariate_analysis_results
+                        before = results.get(experiment_name)
                         try:
                             await self._run_covariate_analysis(exp_cfg, selected_model=selected_model)
+                        except asyncio.CancelledError:
+                            self._mark_stopped_result(results, experiment_name, before)
+                            raise
                         except Exception as e:
                             logger.error(f"Covariate analysis failed: {e}", exc_info=True)
 
@@ -2217,15 +2347,23 @@ class MLForecastLabApp:
             async def _tuning_trigger(experiment_name: str, model_name: str,
                                       n_trials: int = 30, strategy: str = "tpe",
                                       param_schema: dict = None):
+                # v2.63.0: one of the experiment's jobs for Stop Training.
+                self._track_ui_job(experiment_name, "tuning")
                 try:
                     # Tuning runs n_trials × CV fits — a full training
                     # workload. Serialise behind the global training
                     # lock (audit F7: the lock's "all code paths" claim
                     # previously excluded tuning + covariate analysis).
                     async with self._training_lock:
-                        await self._run_tuning(
-                            experiment_name, model_name, n_trials, strategy, param_schema
-                        )
+                        results = self.web_app.state.appstate.tuning_results
+                        before = results.get(experiment_name)
+                        try:
+                            await self._run_tuning(
+                                experiment_name, model_name, n_trials, strategy, param_schema
+                            )
+                        except asyncio.CancelledError:
+                            self._mark_stopped_result(results, experiment_name, before)
+                            raise
                 except Exception as e:
                     logger.error(f"Tuning failed: {e}", exc_info=True)
                     tr = self.web_app.state.appstate.tuning_results.get(experiment_name)
@@ -2243,6 +2381,9 @@ class MLForecastLabApp:
             async def _tune_all_trigger(experiment_name: str,
                                         n_trials: int = 30,
                                         strategy: str = "tpe"):
+                # v2.63.0: one of the experiment's jobs for Stop Training:
+                # the sweep tunes this experiment's models only.
+                self._track_ui_job(experiment_name, "Tune all")
                 await self.load_config()
                 exp_cfg = next(
                     (c for c in self.config.experiments if c.name == experiment_name),
@@ -2268,9 +2409,17 @@ class MLForecastLabApp:
                         # interleave between models rather than waiting
                         # hours for the full tune-all to finish.
                         async with self._training_lock:
-                            await self._run_tuning(
-                                experiment_name, m_name, n_trials, strategy, None,
-                            )
+                            results = self.web_app.state.appstate.tuning_results
+                            before = results.get(experiment_name)
+                            try:
+                                await self._run_tuning(
+                                    experiment_name, m_name, n_trials, strategy, None,
+                                )
+                            except asyncio.CancelledError:
+                                # The sweep ends here: the models already
+                                # tuned stay in tune_all_results.
+                                self._mark_stopped_result(results, experiment_name, before)
+                                raise
                     except Exception as e:
                         logger.error("tune-all: %s/%s failed: %s",
                                      experiment_name, m_name, e, exc_info=True)
@@ -2304,6 +2453,11 @@ class MLForecastLabApp:
             # straight to _retrain_and_cache rather than _retrain_single
             # (which also has a lab-mode branch that runs a benchmark).
             async def _retrain_trigger(experiment_name: str):
+                # v2.63.0: one of the experiment's jobs for Stop Training.
+                # Cancelling it leaves the cached model as it was: this
+                # path never clears it (replace-target drops the stale
+                # one itself before it starts the retrain).
+                self._track_ui_job(experiment_name, "retrain")
                 # Re-read config so any YAML edits applied just before this
                 # call are picked up before the retrain runs.
                 await self.load_config()
@@ -2328,44 +2482,9 @@ class MLForecastLabApp:
 
             self.web_app.state.appstate.retrain_callback = _retrain_trigger
 
-            # Register stop-training callback
-            async def _stop_training_trigger(experiment_name: str) -> bool:
-                # Set the cooperative cancel flag FIRST: cancelling the
-                # asyncio task only abandons the coroutine — the
-                # executor thread running model.fit keeps the CPU
-                # saturated until it checks this flag (audit F10).
-                ev = self._cancel_events.get(experiment_name)
-                if ev is not None:
-                    ev.set()
-                task = self._running_tasks.get(experiment_name)
-                # Also check pipeline tasks launched from the web UI
-                if not task or task.done():
-                    pt = getattr(self.web_app.state.appstate, '_pipeline_tasks', {})
-                    task = pt.get(experiment_name)
-                if task and not task.done():
-                    task.cancel()
-                    try:
-                        await task
-                    except asyncio.CancelledError:
-                        pass
-                    except Exception:
-                        pass
-                    self.web_app.state.appstate.end_benchmark(experiment_name)
-                    # Emit pipeline_end event so the Training tab SSE stream closes
-                    try:
-                        from ml_forecast_lab.training_events import TrainingEventBus, TrainingEvent
-                        TrainingEventBus.get_instance().publish(TrainingEvent(
-                            event_type="pipeline_end",
-                            experiment_name=experiment_name,
-                            message="Training cancelled by user",
-                        ))
-                    except Exception:
-                        pass
-                    logger.info(f"Cancelled training task for {experiment_name}")
-                    return True
-                return False
-
-            self.web_app.state.appstate.stop_training_callback = _stop_training_trigger
+            # Register stop-training callback (v2.63.0: a method, so it can
+            # be tested without starting the web server).
+            self.web_app.state.appstate.stop_training_callback = self._stop_training
             self.web_app.state.appstate.history_db = self.history_db
 
             # Rollback callback for the "Roll back to previous" button on
@@ -2438,6 +2557,206 @@ class MLForecastLabApp:
 
         except Exception as e:
             logger.error(f"Failed to start web server: {e}", exc_info=True)
+
+    def _new_cancel_event(self, experiment_name: str) -> threading.Event:
+        """A fresh cooperative cancel flag for one training run (audit F10).
+
+        v2.63.0: paired with the task the run is in, so Stop Training sets
+        it only when it cancels that task. A job Stop leaves alone (another
+        experiment's, or a run in a task Stop does not track) is never
+        aborted at its next epoch while its coroutine carries on. A task
+        keeps the flag of its newest run; finished tasks' pairs are dropped
+        here.
+        """
+        ev = threading.Event()
+        task = asyncio.current_task()
+        pairs = [
+            (t, e) for t, e in self._cancel_events.get(experiment_name, [])
+            if t is not None and t is not task and not t.done()
+        ]
+        pairs.append((task, ev))
+        self._cancel_events[experiment_name] = pairs
+        return ev
+
+    def _track_ui_job(self, experiment_name: str, label: str) -> None:
+        """Register the running task as one of *experiment_name*'s jobs
+        started from the web UI, so Stop Training cancels it (v2.63.0).
+
+        Called first thing in the callbacks the routes spawn, so a job
+        still waiting on ``load_config`` or ``_training_lock`` is reached
+        too. The done-callback removes this task's entry only.
+        """
+        task = asyncio.current_task()
+        if task is None:
+            return
+        jobs = self._ui_jobs.setdefault(experiment_name, {})
+        if task in jobs:
+            return
+        jobs[task] = label
+
+        def _drop(t, name=experiment_name):
+            mine = self._ui_jobs.get(name)
+            if mine is not None:
+                mine.pop(t, None)
+                if not mine:
+                    self._ui_jobs.pop(name, None)
+
+        task.add_done_callback(_drop)
+
+    @staticmethod
+    def _mark_stopped_result(results: dict, experiment_name: str, before) -> None:
+        """v2.63.0: mark the tuning or covariate-analysis result a cancelled
+        run created as failed. Left "running", its route refused every
+        later run (409) and the tab kept its progress view until a
+        restart. *before* is the result held when the run started; a run
+        cancelled before it made its own leaves that one alone.
+        """
+        cur = results.get(experiment_name)
+        if cur is None or cur is before or cur.status != "running":
+            return
+        cur.status = "failed"
+        if hasattr(cur, "error_message"):
+            cur.error_message = "Stopped with Stop Training"
+
+    @staticmethod
+    def _job_list(labels) -> str:
+        """``a``, ``a and b``, ``a, b and c``; a repeated job as ``retrain (2)``."""
+        counts: dict = {}
+        for label in labels:
+            counts[label] = counts.get(label, 0) + 1
+        names = [lb if n == 1 else f"{lb} ({n})" for lb, n in counts.items()]
+        if len(names) == 1:
+            return names[0]
+        return ", ".join(names[:-1]) + " and " + names[-1]
+
+    def _drop_queued_retrains(self, experiment_name: str) -> int:
+        """Remove *experiment_name*'s scheduled retrains still on
+        ``_retrain_queue`` (not yet taken by the consumer); return how
+        many (v2.63.0, Stop Training).
+
+        Synchronous, so the consumer cannot take an entry between the read
+        and the refill. The other entries keep their order; each removed
+        entry gets the ``task_done`` the consumer would have given it.
+        ``_next_retrain_per_exp`` is left alone: the period is skipped.
+        """
+        entries = self._retrain_queue._queue
+        kept = [cfg for cfg in entries if cfg.name != experiment_name]
+        removed = len(entries) - len(kept)
+        if removed:
+            entries.clear()
+            entries.extend(kept)
+            for _ in range(removed):
+                self._retrain_queue.task_done()
+        return removed
+
+    async def _stop_training(self, experiment_name: str) -> bool:
+        """Stop every training job of one experiment (Stop Training).
+
+        The experiment's jobs, whatever started them:
+
+        - a scheduled retrain in ``_running_tasks`` (for a lab experiment,
+          a benchmark), run while ``_retrain_queue_consumer`` holds
+          ``_training_lock``;
+        - a scheduled retrain the consumer has taken off the queue and
+          holds while it waits on that lock (``_retrain_waiting``). It has
+          no task yet, so it is marked stopped, and the consumer skips it
+          once it gets the lock;
+        - a scheduled retrain still on ``_retrain_queue``, not yet taken
+          by the consumer: removed (``_drop_queued_retrains``). Left there,
+          it started once the lock was free, for a lab experiment a whole
+          benchmark of the experiment just stopped. The scheduler's timer
+          is not reset, so that retrain period is skipped, as for a
+          cancelled running retrain;
+        - a UI benchmark pipeline in ``appstate._pipeline_tasks``;
+        - the jobs started from the web UI (``_ui_jobs``): Retrain and the
+          routes that retrain (promote, apply tuning, apply covariate best,
+          toggle mode, replace target), tuning, Tune all and covariate
+          analysis.
+
+        Any of them can hold the lock while others wait on it, in either
+        order: X's scheduled retrain running with X's UI benchmark
+        waiting, or X's UI benchmark running with X's scheduled retrain
+        waiting. v2.63.0: only one task was cancelled, the scheduled one
+        first, so the lock passed to the benchmark the user had just
+        stopped and it ran; in the other order the waiting scheduled run
+        was not visible at all and started right after Stop. Every task is
+        now cancelled before any is awaited, so a task waiting on the lock
+        gets its CancelledError before the lock is released and never
+        starts.
+
+        Only the cooperative cancel flags of the runs in the tasks being
+        cancelled are set; a job Stop leaves alone (another experiment's,
+        or a run in a task none of these registries holds) carries on
+        unharmed.
+
+        Returns True when anything was cancelled, marked stopped or
+        removed from the queue.
+        """
+        appstate = self.web_app.state.appstate if self.web_app is not None else None
+        candidates = [("scheduled retrain", self._running_tasks.get(experiment_name))]
+        if appstate is not None:
+            candidates.append((
+                "benchmark pipeline",
+                getattr(appstate, "_pipeline_tasks", {}).get(experiment_name),
+            ))
+        candidates.extend(
+            (label, task)
+            for task, label in list(self._ui_jobs.get(experiment_name, {}).items())
+        )
+        live: list = []
+        for label, task in candidates:
+            if task is None or task.done():
+                continue
+            if any(task is t for _, t in live):
+                continue
+            live.append((label, task))
+        labels = [label for label, _ in live]
+        # v2.63.0: the consumer's in-hand entry. No await between this and
+        # the cancels below, so the consumer cannot start it meanwhile.
+        waiting = self._retrain_waiting
+        if (waiting is not None and waiting["name"] == experiment_name
+                and not waiting["stopped"]):
+            waiting["stopped"] = True
+            labels.append("waiting scheduled retrain")
+        # v2.63.0: and its entries still on the queue, before the first
+        # await below: once the cancels release the lock the consumer
+        # would take them.
+        labels.extend(
+            ["queued scheduled retrain"] * self._drop_queued_retrains(experiment_name)
+        )
+        if not labels:
+            return False
+        # Set the cooperative cancel flags FIRST: cancelling the asyncio
+        # task only abandons the coroutine — the executor thread running
+        # model.fit keeps the CPU saturated until it checks its flag
+        # (audit F10). v2.63.0: only the flags of the tasks cancelled here.
+        for task, ev in self._cancel_events.get(experiment_name, []):
+            if any(task is t for _, t in live):
+                ev.set()
+        for _, task in live:
+            task.cancel()
+        for _, task in live:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+        if appstate is not None:
+            appstate.end_benchmark(experiment_name)
+        # Emit pipeline_end so the Training tab's SSE stream closes.
+        try:
+            TrainingEventBus.get_instance().publish(TrainingEvent(
+                event_type="pipeline_end",
+                experiment_name=experiment_name,
+                message="Training cancelled by user",
+            ))
+        except Exception:
+            pass
+        logger.info(
+            f"Cancelled training for {experiment_name}: {self._job_list(labels)}"
+        )
+        return True
 
     async def update_experiment(self, experiment_name: str, is_lab_mode: bool):
         """
@@ -2732,6 +3051,7 @@ class MLForecastLabApp:
         start: datetime,
         now: datetime,
         freq: str,
+        incomplete: Optional[set] = None,
     ) -> list:
         """Fetch and preprocess ``load_subtract`` sensors for one experiment.
 
@@ -2739,9 +3059,26 @@ class MLForecastLabApp:
         directly to ``apply_load_subtract``. Each series is on the same
         grid (``freq``) as the target load.
 
-        Fetch path mirrors the target-load path in ``_fetch_and_preprocess``
-        (raw history via HA REST, tz-naive normalisation), but runs the
-        cumulative→interval step based on each entry's explicit
+        v2.63.0: each sensor's raw history is cached in SQLite like the
+        target's, in the bare entity table (``safe_table_name``), and only
+        the rows newer than the cache are fetched from HA. It used to be
+        fetched whole from HA on every call and never kept, so the usable
+        window was capped at HA's recorder retention: older target rows were
+        dropped (``on_missing: drop``) or kept with nothing subtracted
+        (``zero``). The cache is the covariate one
+        (``CovariateResolver.fetch_entity_history``); sharing the target's
+        namespace means a sensor that is another experiment's target reads
+        that experiment's history. When only cached rows are served — HA
+        failed, or returned nothing while the sensor's live state says it is
+        gone — the sensor's ``entity_id`` is added to ``incomplete`` (when
+        given), so the caller keeps the net-actuals table and today's seed as
+        the last complete fetch left them; with ``on_missing: error`` the
+        sensor is skipped instead, since the rows after the cache would
+        raise.
+
+        Normalisation mirrors the target-load path in ``_fetch_and_preprocess``
+        (tz-naive UTC), but runs the cumulative→interval step based on each
+        entry's explicit
         ``source`` field. ``source='auto'`` defers to the target's
         ``source_is_cumulative``/``reset_daily`` — correct only when the
         subtract sensor has the same semantics as the parent.
@@ -2760,13 +3097,35 @@ class MLForecastLabApp:
         )
 
         inputs: list = []
+        resolver = getattr(self, "covariate_resolver", None)
         for sub_cfg in exp_cfg.load_subtract:
             entity_id = sub_cfg.entity_id
             try:
-                raw_records = await self.ha_interface.get_history(
-                    entity_id, start, now,
-                )
-                sub_df = normalise_history(raw_records)
+                shortfall = None
+                if self.history_db is not None and resolver is not None:
+                    sub_df, shortfall = await resolver.fetch_entity_history(
+                        entity_id, start, now,
+                        table=self.history_db.safe_table_name(entity_id),
+                        freq=freq, label="load_subtract",
+                    )
+                else:
+                    raw_records = await self.ha_interface.get_history(
+                        entity_id, start, now,
+                    )
+                    sub_df = normalise_history(raw_records)
+                complete = shortfall is None
+                if not complete and sub_cfg.on_missing == "error":
+                    # v2.63.0: the cached rows stop before `now`, and
+                    # `on_missing: error` would raise on the rows after them
+                    # and abort the run. Skip the sensor, as a failed fetch
+                    # with nothing cached is skipped.
+                    logger.warning(
+                        f"    ✗ load_subtract[{entity_id}] fetch failed: "
+                        f"{shortfall}"
+                    )
+                    continue
+                if not complete and incomplete is not None:
+                    incomplete.add(entity_id)
                 if sub_df.empty:
                     logger.warning(
                         f"    ⊘ load_subtract[{entity_id}]: no history returned "
@@ -2829,8 +3188,10 @@ class MLForecastLabApp:
 
                 logger.info(
                     f"    ↓ load_subtract[{entity_id}]: "
-                    f"{len(raw_records)} raw → {len(sub_series)} aligned "
-                    f"(source={source}, on_missing={sub_cfg.on_missing})"
+                    f"{len(sub_df)} raw → {len(sub_series)} aligned "
+                    f"(source={source}, on_missing={sub_cfg.on_missing}"
+                    + ("" if complete else ", cached rows only")
+                    + ")"
                 )
             except Exception as e:
                 # Non-fatal per-sensor: log and skip. apply_load_subtract will
@@ -2840,6 +3201,63 @@ class MLForecastLabApp:
                 )
 
         return inputs
+
+    def _log_stuck_daily_counter(self, exp_cfg, stuck, masked: list) -> None:
+        """Report the stretches a stuck daily counter was masked over.
+
+        v2.63.0: a WARNING while the counter is stuck now (its open span),
+        one INFO line for the stretches in the recorded history. A span
+        starts when the counter last changed, which can be hours before the
+        midnight it missed, so both are named. A latency under a minute
+        reads "within a minute", not "within 0 min"; an open span with no
+        interval masked says so instead of "0 interval(s)". v2.63.0 final
+        review: in neutral words, since that happens both when HA has no
+        current reading and when it was not asked (the recorder's last row
+        is under two intervals old, so nothing was carried past it).
+        """
+        tz = self._local_tz()
+
+        def _local(ts) -> str:
+            return (
+                pd.Timestamp(ts).tz_localize("UTC").tz_convert(tz)
+                .strftime("%d %b %H:%M")
+            )
+
+        secs = stuck.latency.total_seconds()
+        within = (
+            "a minute" if secs < 60 else f"{int(np.ceil(secs / 60))} min"
+        )
+        closed = []
+        for (start, end), n in zip(stuck.spans, masked):
+            if end is None:
+                midnight = stuck.open_midnight or start
+                tail = (
+                    f"the {n} interval(s) since then are treated as "
+                    f"unmeasured, not as zero use."
+                    if n else
+                    "no interval since then is in the data yet."
+                )
+                logger.warning(
+                    f"  ⚠ {exp_cfg.target_entity}: the daily total has not "
+                    f"changed since {_local(start)} and still read "
+                    f"{stuck.held_value:g} after local midnight "
+                    f"({_local(midnight)}), although it normally changes "
+                    f"within {within} of midnight, so it has probably "
+                    f"stopped reporting: {tail}"
+                )
+            else:
+                closed.append((start, end, n))
+        if closed:
+            detail = "; ".join(
+                f"{_local(a)}→{_local(b)} ({n} intervals)"
+                for a, b, n in closed[:3]
+            )
+            logger.info(
+                f"  {exp_cfg.target_entity}: {len(closed)} stretch(es) in "
+                f"the history when the daily total stopped reporting across "
+                f"midnight are treated as unmeasured, not as zero use: "
+                f"{detail}"
+            )
 
     def _log_load_subtract_audit(self, exp_cfg, audit: dict) -> None:
         """Emit a human-readable summary of load_subtract audit stats.
@@ -2918,6 +3336,8 @@ class MLForecastLabApp:
 
     async def _record_net_actuals(
         self, exp_cfg, net: pd.Series, now: datetime, audit: dict,
+        incomplete: Optional[set] = None,
+        today_net: Optional[pd.Series] = None,
     ) -> None:
         """Keep an experiment's target after ``load_subtract``.
 
@@ -2938,8 +3358,13 @@ class MLForecastLabApp:
         Only bins this fetch measured in full are written, so a rewrite
         never replaces a good row with a worse one: nothing when a
         subtracted sensor's fetch failed (``audit`` lists fewer sensors than
-        are configured); nothing before every subtracted sensor's history
-        starts — days older than HA's recorder keeps, where the cached
+        are configured) or, v2.63.0, served only its cached rows
+        (``incomplete``: HA failed, or returned nothing for a sensor that
+        looks gone), whose rows stop where the cache does; nothing before
+        every subtracted sensor's history starts — target history older
+        than a subtracted sensor's cache holds (v2.63.0: they are cached
+        like the target, so these are days from before the sensor was first
+        fetched that HA's recorder had already purged), where the cached
         target would be written with nothing taken off; and, for a
         cumulative target, nothing before the first local midnight after
         that, since the first reading has no rise and the deficit carried
@@ -2957,20 +3382,30 @@ class MLForecastLabApp:
         cumulative = bool(getattr(exp_cfg, "source_is_cumulative", False))
 
         # A sensor that failed to fetch was not subtracted: keep the seed and
-        # the table as the last complete fetch left them.
+        # the table as the last complete fetch left them. v2.63.0: so is one
+        # served from its cache after HA failed or returned nothing for a
+        # sensor that looks gone (``incomplete``), whose rows stop where the
+        # cache does.
         per_sensor = audit.get("per_sensor", [])
-        if len(per_sensor) < len(exp_cfg.load_subtract or []):
+        if len(per_sensor) < len(exp_cfg.load_subtract or []) or incomplete:
             logger.info(
-                f"  {exp_cfg.name}: a load_subtract sensor was not fetched; "
-                f"actuals after subtraction are left as they were"
+                f"  {exp_cfg.name}: a load_subtract sensor was not fetched"
+                + (f" in full ({', '.join(sorted(incomplete))})" if incomplete else "")
+                + "; actuals after subtraction are left as they were"
             )
             return
         if cumulative:
             now_utc = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
             today = now_utc.astimezone(tz).date()
+            # v2.63.0: ``today_net`` is the same subtraction on the series
+            # before a stuck stretch was masked (see _fetch_and_preprocess).
+            src = net
+            if today_net is not None:
+                src = pd.to_numeric(today_net, errors="coerce").astype(float)
+            src_dates = local_dates if src is net else self._local_dates(src.index)
             self._net_today[exp_cfg.name] = {
                 "date": today,
-                "value": float(net[local_dates == today].sum()),
+                "value": float(src[src_dates == today].sum()),
             }
 
         if not self.history_db:
@@ -3398,6 +3833,13 @@ class MLForecastLabApp:
                     ent, getattr(cov, "future_value_key", None),
                 ))
 
+        # v2.63.0: each load_subtract sensor's history, cached in the bare
+        # entity table like a target's.
+        for sub in (getattr(exp, "load_subtract", None) or []):
+            ent = getattr(sub, "entity_id", None)
+            if ent:
+                _add(ent)
+
         # v2.55.0: the experiment's own net-actuals table.
         if getattr(exp, "load_subtract", None) and getattr(exp, "name", None):
             try:
@@ -3417,7 +3859,8 @@ class MLForecastLabApp:
         far shorter, purge window, those rows are unrecoverable. Retention
         is therefore the LARGEST ``max_age`` among every experiment
         referencing the entity behind ``table``, in any role: target,
-        state-mode external forecast, or covariate.
+        state-mode external forecast, covariate, or (v2.63.0)
+        ``load_subtract`` sensor.
 
         Rebuilt from the live config on each call rather than cached:
         ``load_config`` rebinds a new ``AppConfig`` on a timer and on
@@ -3505,6 +3948,9 @@ class MLForecastLabApp:
         # (off → entire Forecast Accuracy view silently broken) and the
         # cost is negligible (~72 KB / experiment for a 30-day window,
         # bounded by the cleanup call below).
+        # v2.63.0: the whole table, rows before the window included, for the
+        # backfill check below.
+        table_rows = df
         if self.history_db and table_name:
             # Offloaded: the DB lock may be held by a long analytics
             # read in a worker thread; waiting for it inline would
@@ -3515,6 +3961,7 @@ class MLForecastLabApp:
             if not cached_df.empty:
                 # Rename 'y' back to 'value' for consistency
                 cached_df = cached_df.rename(columns={"y": "value"})
+                table_rows = cached_df
                 # Ensure tz-naive for comparison (SQLite stores naive, start is tz-aware)
                 start_naive = start.replace(tzinfo=None)
                 cached_df = cached_df[cached_df["ds"] >= start_naive]
@@ -3525,19 +3972,70 @@ class MLForecastLabApp:
                     )
 
         # --- Fetch delta from HA API ---
-        if len(df) > 0:
+        # v2.63.0: a cache that starts inside the window is backfilled once
+        # per process, with the covariate cache's per-table bookkeeping. The
+        # table is the entity's: other experiments on the sensor and
+        # load_subtract sensors write it too, and a delta fetch only extends
+        # it forwards, so a target read after either cached a shorter window
+        # kept that window and only grew it by a day each day.
+        # v2.63.0: coverage is judged on the whole table, rows before the
+        # window start included. On the in-window rows alone, a target quiet
+        # at its window start (a solar counter at night) was fetched whole
+        # after every restart, and that frame gained HA's start-state row.
+        resolver = getattr(self, "covariate_resolver", None)
+        window_start = pd.Timestamp(start.replace(tzinfo=None))
+        backfill = (
+            len(df) > 0 and resolver is not None and table_name is not None
+            and resolver.window_needs_backfill(
+                table_name, table_rows, window_start, freq,
+            )
+        )
+        full_window = len(df) == 0 or backfill
+
+        def _delta_start():
             # Only fetch records newer than our latest cached record
             last_cached = df["ds"].max()
             # Ensure tz-aware for HA API
             if hasattr(last_cached, 'tzinfo') and last_cached.tzinfo is None:
                 last_cached = last_cached.tz_localize("UTC")
-            fetch_start = last_cached
+            return last_cached
+
+        if not full_window:
+            fetch_start = _delta_start()
         else:
             fetch_start = start
+            if backfill:
+                logger.info(
+                    f"  Cache for {exp_cfg.target_entity} starts inside the "
+                    f"requested window — fetching the full window once to "
+                    f"backfill, then resuming delta fetches."
+                )
 
-        raw_records = await self.ha_interface.get_history(
-            exp_cfg.target_entity, fetch_start, now
-        )
+        try:
+            raw_records = await self.ha_interface.get_history(
+                exp_cfg.target_entity, fetch_start, now
+            )
+        except Exception as e:
+            if not backfill:
+                raise
+            # v2.63.0: HA can fail a long request it would answer short.
+            # Serve the cache plus the delta, as the covariate path serves
+            # its cache; the horizon stays unrecorded, so the next fetch
+            # tries the backfill again (rows HA's recorder purges meanwhile
+            # would be lost for good if it waited for a restart).
+            logger.warning(
+                f"  Backfill of {exp_cfg.target_entity} failed ({e}); using "
+                f"the {len(df)} cached records and fetching only newer ones. "
+                f"The full window is tried again on the next fetch."
+            )
+            full_window = False
+            fetch_start = _delta_start()
+            raw_records = await self.ha_interface.get_history(
+                exp_cfg.target_entity, fetch_start, now
+            )
+        # Recorded only once HA has answered, as on the covariate path.
+        if full_window and resolver is not None and table_name is not None:
+            resolver.note_window_fetched(table_name, window_start)
         new_df = normalise_history(raw_records)
 
         # Normalise all timestamps to tz-naive UTC for consistency
@@ -3595,12 +4093,21 @@ class MLForecastLabApp:
         # publishes timestamps in the past — the holiday/empty-tank case
         # for a `cumulative` + `reset_daily` daily counter is the canonical
         # trigger. Synthesise samples from `last_ts + interval` up to
-        # `now`, all carrying the live state, so `last_ts ≈ now` and the
-        # rest of the pipeline (lag features, cumulative seed, forecast
-        # anchoring) sees a frame consistent with current wall-clock.
+        # `now`, all carrying the live state, so the grid reaches `now`.
+        # v2.63.0: the forecast is anchored at the grid's end, not at the
+        # last measured label (`_forecast_anchor`), so it starts at `now`
+        # even when those intervals are masked as unmeasured below; its
+        # lag features then read them imputed and flagged.
         # Synthetics are NOT persisted — they're regenerated from the
         # live state each cycle so a real source resumption immediately
-        # supersedes them.
+        # supersedes them. v2.63.0: carried past local midnight, a
+        # reset_daily counter's nonzero reading is yesterday's total; when
+        # the counter changes throughout the day and soon after midnight,
+        # the intervals from its last change are masked further down.
+        # v2.63.0: the recorder's own rows, before any carry-forward
+        # synthetics, for the stuck-daily-counter check below.
+        recorder_rows = df
+        guard_live_val: Optional[float] = None
         recorder_last_ts = pd.Timestamp(df["ds"].max())
         if recorder_last_ts.tzinfo is not None:
             recorder_last_ts = recorder_last_ts.tz_convert(None)
@@ -3627,6 +4134,7 @@ class MLForecastLabApp:
                 except (TypeError, ValueError):
                     live_val = None
 
+            guard_live_val = live_val
             if live_val is not None:
                 synth_start = recorder_last_ts + pd.Timedelta(
                     minutes=exp_cfg.interval_minutes
@@ -3656,6 +4164,33 @@ class MLForecastLabApp:
                         f"synthetic ticks (not persisted to cache)"
                     )
 
+        # --- Stuck daily counter (v2.63.0) --------------------------------
+        # A reset_daily counter that changes throughout the day and normally
+        # soon after local midnight, and has held a nonzero reading past
+        # one, has stopped reporting: the carried (or recorded-gap)
+        # intervals from its last change are not zero use. They are masked
+        # as unmeasured after resampling, the recovery reading's bin with
+        # them. Counters that change only with use are not judged and are
+        # left as they were. The flag is replaced only by a fetch that gets
+        # this far; a failed one leaves it, and the seed re-checks it
+        # against the live state.
+        self._stuck_daily_counter.pop(exp_cfg.name, None)
+        stuck = None
+        if exp_cfg.source_is_cumulative and exp_cfg.reset_daily:
+            from ml_forecast_lab.preprocessing import find_stuck_daily_counter
+            try:
+                stuck = find_stuck_daily_counter(
+                    recorder_rows["ds"], recorder_rows["value"],
+                    self._local_tz(), exp_cfg.interval_minutes, now_naive,
+                    live_value=guard_live_val,
+                )
+            except Exception as e:
+                logger.debug(
+                    f"  Stuck daily counter check skipped for "
+                    f"{exp_cfg.target_entity}: {e}"
+                )
+                stuck = None
+
         # --- Set DatetimeIndex ---
         df = df.set_index("ds").sort_index()
         series = df["value"]
@@ -3677,6 +4212,21 @@ class MLForecastLabApp:
             gap_max_minutes=exp_cfg.gap_max_minutes,
         )
 
+        # v2.63.0: today's use so far, for the cumulative seed under
+        # load_subtract, comes from the series before masking (see below).
+        unmasked_series = None
+        if stuck is not None and stuck.spans:
+            from ml_forecast_lab.preprocessing import mask_stuck_spans
+            unmasked_series = series
+            series, masked = mask_stuck_spans(series, stuck.spans, freq)
+            if stuck.open_since is not None:
+                self._stuck_daily_counter[exp_cfg.name] = {
+                    "since": stuck.open_since,
+                    "value": stuck.held_value,
+                    "midnight": stuck.open_midnight,
+                }
+            self._log_stuck_daily_counter(exp_cfg, stuck, masked)
+
         # --- Load subtract (optional) ---
         #
         # Runs BEFORE clip_outliers so that outlier bounds are computed on the
@@ -3685,9 +4235,10 @@ class MLForecastLabApp:
         # clipping ran first, those spikes would elevate the 99.5-percentile
         # bound and mute real baseline peaks after subtraction.
         if getattr(exp_cfg, "load_subtract", None):
+            subtract_incomplete: set = set()
             try:
                 subtract_inputs = await self._prepare_load_subtract_inputs(
-                    exp_cfg, start, now, freq,
+                    exp_cfg, start, now, freq, incomplete=subtract_incomplete,
                 )
             except Exception as e:
                 logger.error(
@@ -3722,12 +4273,47 @@ class MLForecastLabApp:
                             f"contiguous for feature construction."
                         )
                     self._log_load_subtract_audit(exp_cfg, sub_audit)
+                    # v2.63.0: with a stuck stretch masked, the recovery bin
+                    # is masked too, so summing today's masked net bins
+                    # leaves out everything the target counted while it was
+                    # not reporting (4.2 kWh against a true 16.8 in the
+                    # pinning test). Subtracting from the unmasked series
+                    # instead lets the deficit carry net the subtracted use
+                    # out of the recovery reading, which carries the day's
+                    # count so far: the day's total is right even though no
+                    # single bin of the stretch is. While the stretch is
+                    # still open, both give the same figure (nothing since
+                    # the stall), so the seed is unchanged then. Labels and
+                    # the net-actuals table keep the masked series.
+                    # v2.63.0 final review: quiet, because its below-zero and
+                    # unmeasured-day lines describe the unmasked series: on
+                    # every fetch it named a stall's day "unmeasured" that
+                    # the labels and the net-actuals table keep measured.
+                    today_net = None
+                    if unmasked_series is not None and exp_cfg.source_is_cumulative:
+                        try:
+                            today_net, _ = apply_load_subtract(
+                                unmasked_series, subtract_inputs,
+                                carry_deficit_days=self._local_dates(
+                                    unmasked_series.index
+                                ),
+                                quiet=True,
+                            )
+                        except Exception as e:
+                            logger.debug(
+                                f"  {exp_cfg.name}: today's net use from the "
+                                f"unmasked series failed ({e}); seeding from "
+                                f"the measured bins only"
+                            )
+                            today_net = None
                     # v2.55.0: scoring, bands and the cumulative seed use
                     # this series too. Non-fatal: a failed write leaves the
                     # previous actuals in place and the forecast unaffected.
                     try:
                         await self._record_net_actuals(
                             exp_cfg, series, now, sub_audit,
+                            incomplete=subtract_incomplete,
+                            today_net=today_net,
                         )
                     except Exception as e:
                         logger.warning(
@@ -5062,9 +5648,9 @@ class MLForecastLabApp:
         completed_models = {}
         rankings = {}
 
-        # Fresh cooperative-cancel flag for this run (audit F10).
-        cancel_ev = threading.Event()
-        self._cancel_events[exp_cfg.name] = cancel_ev
+        # Fresh cooperative-cancel flag for this run (audit F10), tied to
+        # this task so only a Stop that cancels it sets it (v2.63.0).
+        cancel_ev = self._new_cancel_event(exp_cfg.name)
 
         # v2.41.0 (audit F8): build the SAME future-known feature frame
         # production training uses (_retrain_and_cache) and pass it into
@@ -6041,7 +6627,21 @@ class MLForecastLabApp:
 
         # 5. Generate full forecast curve at regular intervals
         n_lags = 12
-        last_ts = combined.index[-1]
+        # v2.63.0: at the end of the grid, not the last supervised row,
+        # when the newest labels are unmeasured (_forecast_anchor). The
+        # tail's covariate indicators as in _compute_cached_forecast (a
+        # no-op here: nothing is pinned, so each emitted indicator's column
+        # is already its covariate's own mask), on a copy: the training
+        # windows above read the report's frame.
+        _win_inf_prod = _flag_imputed_tail_covariates(
+            missing_report["window_frame"], combined.index[-1], df,
+            _pinned_indicator_map(
+                missing_report.get("indicator_cols") or [], feature_cols,
+            ),
+        )
+        last_ts, _anchor_frame = _forecast_anchor(
+            combined, df.index, _win_inf_prod,
+        )
         lag_values = y[-n_lags:]
         future_periods = getattr(exp_cfg, 'future_periods', 48)
 
@@ -6050,7 +6650,7 @@ class MLForecastLabApp:
             # Model was trained with horizons [1, 2, ..., future_periods] so
             # predict_sequence returns all steps directly — no interpolation.
             # Uses build_inference_window (not create_sliding_windows) so
-            # the window's last timestep IS combined.iloc[-1] = last_ts,
+            # the window's last timestep IS last_ts (the grid end, v2.63.0),
             # not last_ts - 1 interval. See features.build_inference_window
             # docstring for the rationale.
             from ml_forecast_lab.features import (
@@ -6139,8 +6739,9 @@ class MLForecastLabApp:
             # The window frame's tail up to last_ts: contiguous grid
             # rows, so the model's 24 h of context is 24 h of wall clock
             # even when the target has a recent outage (imputed there,
-            # and flagged via the y_missing channel).
-            _frame_tail_prod = missing_report["window_frame"].loc[:last_ts]
+            # and flagged via the y_missing channel). v2.63.0: up to the
+            # grid end when the newest labels are unmeasured.
+            _frame_tail_prod = _win_inf_prod.loc[:last_ts]
             last_window, _ = build_inference_window(
                 _frame_tail_prod,
                 'target', window_size=past_window_size_prod,
@@ -6238,8 +6839,9 @@ class MLForecastLabApp:
                         except Exception as e:
                             logger.debug(f"Future fetch failed for {cov_name}: {e}")
 
+            # v2.63.0: read at the anchor row (_forecast_anchor).
             last_cov_vals = {
-                c: float(combined[c].iloc[-1]) if c in combined.columns else 0.0
+                c: float(_anchor_frame[c].iloc[-1]) if c in _anchor_frame.columns else 0.0
                 for c in raw_cov_cols
             }
 
@@ -6260,8 +6862,8 @@ class MLForecastLabApp:
                 missing_report.get("indicator_cols") or [], feature_cols,
             )
             last_flag_vals = {
-                c: float(combined[c].iloc[-1])
-                for c in cov_indicators if c in combined.columns
+                c: float(_anchor_frame[c].iloc[-1])
+                for c in cov_indicators if c in _anchor_frame.columns
             }
             _lag_reach = max(
                 n_lags, steps_per_day * 2, max(rolling_windows or [1]),
@@ -6527,6 +7129,15 @@ class MLForecastLabApp:
         """Retrain a single experiment (per-experiment timer)."""
         self._update_running = True
         cleared_entry = None
+
+        def _keep_previous():
+            if cleared_entry is not None and exp_cfg.name not in self._cached_models:
+                self._cached_models[exp_cfg.name] = cleared_entry
+                logger.warning(
+                    f"  Keeping the previous {cleared_entry.get('model_name')} "
+                    f"for {exp_cfg.name} until a retrain succeeds"
+                )
+
         try:
             # Invalidate stale cache when the production model changes.
             # Without this, intermediate forecast cycles between config
@@ -6617,12 +7228,7 @@ class MLForecastLabApp:
             logger.error(f"Retrain failed for {exp_cfg.name}: {e}", exc_info=True)
             # v2.52.7: a failed replacement must not leave the experiment
             # with no model to forecast with until the next retrain.
-            if cleared_entry is not None and exp_cfg.name not in self._cached_models:
-                self._cached_models[exp_cfg.name] = cleared_entry
-                logger.warning(
-                    f"  Keeping the previous {cleared_entry.get('model_name')} "
-                    f"for {exp_cfg.name} until a retrain succeeds"
-                )
+            _keep_previous()
             # v2.52.7: HA unreachable (Core restarting, or the app started
             # first) — retry within minutes, not after retrain_every_hours.
             if _ha_unavailable(e):
@@ -6643,6 +7249,12 @@ class MLForecastLabApp:
                 if status:
                     status.last_benchmark_status = "failed"
                     status.last_error = str(e)
+        except asyncio.CancelledError:
+            # v2.63.0: nor a cancelled one. Stop Training cancels this task,
+            # and CancelledError is not an Exception, so the guard above
+            # missed it: forecasts stopped until the next scheduled retrain.
+            _keep_previous()
+            raise
         finally:
             self._update_running = False
 
@@ -6658,19 +7270,38 @@ class MLForecastLabApp:
                 if exp_cfg.name in self._running_tasks:
                     self._retrain_queue.task_done()
                     continue
-                # Acquire global lock so retrains and benchmarks never overlap
-                async with self._training_lock:
-                    task = asyncio.create_task(self._retrain_single(exp_cfg))
-                    self._running_tasks[exp_cfg.name] = task
-                    task.add_done_callback(
-                        lambda t, n=exp_cfg.name: self._running_tasks.pop(n, None)
-                    )
-                    try:
-                        await task
-                    except asyncio.CancelledError:
-                        logger.info(f"Retrain for {exp_cfg.name} was cancelled")
-                    except Exception:
-                        pass
+                # v2.63.0: this entry is off the queue and has no task until
+                # the lock is ours, so Stop Training could not see it and it
+                # started right after a Stop of the job it waited behind.
+                # Recorded with no await since get(), so Stop can mark it.
+                waiting = {"name": exp_cfg.name, "stopped": False}
+                self._retrain_waiting = waiting
+                try:
+                    # Acquire global lock so retrains and benchmarks never overlap
+                    async with self._training_lock:
+                        if self._retrain_waiting is waiting:
+                            self._retrain_waiting = None
+                        if waiting["stopped"]:
+                            logger.info(
+                                f"Scheduled retrain for {exp_cfg.name} skipped: "
+                                f"Stop Training was used while it waited for "
+                                f"the training lock"
+                            )
+                        else:
+                            task = asyncio.create_task(self._retrain_single(exp_cfg))
+                            self._running_tasks[exp_cfg.name] = task
+                            task.add_done_callback(
+                                lambda t, n=exp_cfg.name: self._running_tasks.pop(n, None)
+                            )
+                            try:
+                                await task
+                            except asyncio.CancelledError:
+                                logger.info(f"Retrain for {exp_cfg.name} was cancelled")
+                            except Exception:
+                                pass
+                finally:
+                    if self._retrain_waiting is waiting:
+                        self._retrain_waiting = None
                 self._retrain_queue.task_done()
         finally:
             self._retrain_consumer_running = False
@@ -7161,9 +7792,9 @@ class MLForecastLabApp:
 
         # Cooperative cancel flag (audit F10) — checked by the epoch
         # callback below so stop-training can halt the executor thread
-        # at the next epoch boundary, not just abandon it.
-        _cancel_ev = threading.Event()
-        self._cancel_events[exp_cfg.name] = _cancel_ev
+        # at the next epoch boundary, not just abandon it. v2.63.0: tied to
+        # this task, so only a Stop that cancels it sets it.
+        _cancel_ev = self._new_cancel_event(exp_cfg.name)
 
         def _cancel_cb(**_kw):
             if _cancel_ev.is_set():
@@ -8438,14 +9069,33 @@ class MLForecastLabApp:
                         f"starts from 0."
                     )
             elif exp_cfg.target_entity:
+                live_seed: Optional[float] = None
                 try:
                     raw = await self.ha_interface.get_state(
                         exp_cfg.target_entity, default=None,
                     )
                     if raw not in (None, "", "unknown", "unavailable"):
-                        today_seed = float(raw)
+                        live_seed = float(raw)
                 except Exception:
-                    today_seed = 0.0
+                    live_seed = None
+                # v2.63.0: while the counter is stuck, its reading is
+                # yesterday's total. The flag can be older than this tick
+                # (a failed fetch leaves it), so it only applies while the
+                # live state still holds the stuck reading.
+                stuck_now = self._stuck_daily_counter.get(exp_cfg.name)
+                if (stuck_now and live_seed is not None
+                        and stuck_now.get("value") is not None):
+                    from ml_forecast_lab.preprocessing import _same_reading
+                    if _same_reading(live_seed, float(stuck_now["value"])):
+                        live_seed = None
+                        logger.warning(
+                            f"  {exp_cfg.name}: {exp_cfg.target_entity} has "
+                            f"not reset since midnight; the cumulative "
+                            f"forecast starts from 0, not from its stale "
+                            f"reading."
+                        )
+                if live_seed is not None:
+                    today_seed = live_seed
 
             # v2.60.0: the reading covers the day up to issued_at, and the
             # slots need not start there. Each slot counts for the part of
@@ -8898,13 +9548,37 @@ class MLForecastLabApp:
                 label="forecast",
                 empty_fill={c: _fill[c] for c in _reinstated if c in _fill} or None,
             )
+            if combined.empty:
+                # v2.63.0: every measured label of the fresh window lies in
+                # its warm-up (a subtracted sensor gone for most of it under
+                # on_missing: drop). Nothing to anchor on: the cached frame
+                # below, as for a failed fetch.
+                raise ValueError(
+                    f"no supervised rows in the fresh window "
+                    f"({_fresh_missing_report['grid_rows']} grid rows, "
+                    f"{_fresh_missing_report['warmup_rows']} of them warm-up "
+                    f"or before the first measured label)"
+                )
+            # v2.63.0: pinned covariate indicators on the rows past the last
+            # supervised one, which the anchor reads when it moves there.
+            _fresh_window_frame = _flag_imputed_tail_covariates(
+                _fresh_missing_report["window_frame"], combined.index[-1],
+                df_fresh,
+                _pinned_indicator_map(required_indicators, feature_cols),
+            )
             _grid_y = df_fresh["y"]
-            _fresh_window_frame = _fresh_missing_report["window_frame"]
             used_fresh_frame = True
             logger.debug(f"  Fresh data: {len(combined)} samples, last={combined.index[-1]}")
         except Exception as e:
             logger.warning(f"  Fresh data fetch failed, using cached data: {e}")
             fetch_error = f"{type(e).__name__}: {e}"
+            # v2.63.0: nothing the fresh path set reaches the fallback, which
+            # anchors on the cached frame's last row (_forecast_anchor).
+            _grid_y = None
+            _fresh_window_frame = None
+            used_fresh_frame = False
+            _reinstated = []
+            diag.pop("reinstated_covariates", None)
             # The cached frame went through the training-time transforms.
             cov_transforms = dict(cache.get("covariate_transforms") or {})
             combined = cache.get("combined")
@@ -8923,7 +9597,14 @@ class MLForecastLabApp:
                 )
 
         n_lags = 12
-        last_ts = combined.index[-1]
+        # v2.63.0: at the end of the fresh grid, not the last supervised
+        # row, when the newest labels are unmeasured (_forecast_anchor).
+        # The cached-frame fallback keeps its last row.
+        last_ts, _anchor_frame = _forecast_anchor(
+            combined,
+            _grid_y.index if used_fresh_frame else None,
+            _fresh_window_frame if used_fresh_frame else None,
+        )
         y = combined["target"].values.astype(np.float32)
         # Provide enough lag values for periodic lags (same-time-yesterday etc.)
         steps_per_day = max(1, 1440 // exp_cfg.interval_minutes)
@@ -8958,7 +9639,7 @@ class MLForecastLabApp:
             raw_cov_cols = neural_covariate_columns(combined.columns)
 
             # Build the single inference window whose last timestep IS
-            # combined.index[-1] = last_ts. The previous implementation
+            # last_ts (the grid end, v2.63.0). The previous implementation
             # called create_sliding_windows with horizon_steps=[1] on a
             # (window_size + 1)-row tail, which reserves the final row
             # as an unused y-label and so produces a window ending at
@@ -9066,6 +9747,8 @@ class MLForecastLabApp:
             # frame when the fresh fetch produced one: contiguous rows up
             # to last_ts, target causally imputed across any recent
             # outage, invented cells flagged via the y_missing channel.
+            # v2.63.0: up to the grid end when the newest labels are
+            # unmeasured, the tail imputed and flagged the same way.
             # The cached-frame fallback has no grid to rebuild from and
             # keeps the legacy supervised tail.
             _win_src = combined
@@ -9174,9 +9857,11 @@ class MLForecastLabApp:
             cov_indicators = _pinned_indicator_map(
                 cache.get("missing_indicators") or [], feature_cols,
             )
+            # v2.63.0: held from the anchor row, which is the grid end's
+            # window-frame row when the newest labels are unmeasured.
             last_flag_vals = {
-                c: float(combined[c].iloc[-1])
-                for c in cov_indicators if c in combined.columns
+                c: float(_anchor_frame[c].iloc[-1])
+                for c in cov_indicators if c in _anchor_frame.columns
             }
 
             steps_per_day = max(1, 1440 // exp_cfg.interval_minutes)
@@ -9202,8 +9887,9 @@ class MLForecastLabApp:
             # covariate has no role=future entry (lagged-only signals)
             # or its future fetch fails. The full tree feature row
             # prefers future_cov_values[c] below when available.
+            # v2.63.0: read at the anchor, like the flags above.
             last_cov_vals = {
-                c: float(combined[c].iloc[-1]) if c in combined.columns else 0.0
+                c: float(_anchor_frame[c].iloc[-1]) if c in _anchor_frame.columns else 0.0
                 for c in raw_cov_cols
             }
 
@@ -9849,6 +10535,15 @@ class MLForecastLabApp:
         searched_on = {"basis": None, "metric": None}
         _tz = getattr(self.config, "timezone", None) or None
 
+        # v2.63.0: cooperative cancel flag for the study's executor thread
+        # (audit F10). Stop Training sets it when it cancels this task; the
+        # thread then stops at the next fold or epoch and starts no further
+        # trial, rather than tuning on outside the training lock until
+        # n_trials or the study timeout. A stopped trial is not recorded;
+        # the baseline fit reads it too.
+        from ml_forecast_lab.models.base import TrainingCancelled
+        cancel_ev = self._new_cancel_event(experiment_name)
+
         def _evaluate(params, search_):
             """Fit one parameter set on the search fold. Returns its
             one-step metrics (empty when the fit failed in the fold) and,
@@ -9867,6 +10562,7 @@ class MLForecastLabApp:
                     future_features_df=tuning_future_features_df,
                     window_frame=search_["window_frame"],
                     window_label_mask=search_["window_label_mask"],
+                    cancel_event=cancel_ev,
                 )
                 metrics = dict(result.metrics)
                 published = None
@@ -10012,8 +10708,13 @@ class MLForecastLabApp:
         # Leaves headroom for the OS, HA core, and other addon processes.
         MEM_FLOOR_MB = 256
 
+
         def objective(trial):
             t_start = _time.time()
+
+            if cancel_ev.is_set():
+                trial.study.stop()
+                return float("inf")
 
             # --- Memory pressure check BEFORE starting a new trial ---
             avail = _get_available_mb()
@@ -10060,12 +10761,21 @@ class MLForecastLabApp:
                 mase = run["metrics"].get("mase", float("inf"))
                 value = _searched_value(run)
                 status = "completed"
+            except TrainingCancelled:
+                trial.study.stop()
+                return float("inf")
             except Exception as e:
                 logger.warning(f"  Trial {trial.number} failed: {e}", exc_info=True)
                 mae = float("inf")
                 rmse = float("inf")
                 mase = float("inf")
                 status = "failed"
+
+            # v2.63.0: a fit that finished after Stop (no epoch check
+            # left to reach) is not recorded either.
+            if cancel_ev.is_set():
+                trial.study.stop()
+                return float("inf")
 
             # Optuna minimises the study's score directly so tuning, model
             # selection, and the leaderboard agree on what "better" means.
@@ -10472,6 +11182,19 @@ class MLForecastLabApp:
         results = {}
         completed = 0
 
+        # v2.63.0: cooperative cancel flag (audit F10). Stop Training sets it
+        # when it cancels this task, so a cell's fit in the executor stops
+        # at its next epoch or boosting round instead of finishing outside
+        # the training lock. The callbacks only report progress otherwise.
+        from ml_forecast_lab.models.base import TrainingCancelled
+        cancel_ev = self._new_cancel_event(exp_cfg.name)
+
+        def _cancel_cb(**_kw):
+            if cancel_ev.is_set():
+                raise TrainingCancelled(
+                    f"{exp_cfg.name}: covariate analysis cancelled via stop-training"
+                )
+
         # Engineered feature columns to exclude when picking covariates for
         # the neural sequence builder (these go in as separate channels via
         # add_temporal=True or as derived features inside the network).
@@ -10613,6 +11336,7 @@ class MLForecastLabApp:
                                 window_step_index=grid_step_index(
                                     _win_arm.loc[:_split_ts].index, _kept_arm,
                                 ),
+                                epoch_callback=_cancel_cb,
                             )
 
                             # Test: bridge is window_size grid rows before
@@ -10682,6 +11406,7 @@ class MLForecastLabApp:
 
                             model.fit(
                                 X_tr, y_tr_for_naive, feature_names=feature_cols,
+                                epoch_callback=_cancel_cb,
                             )
                             y_pred = model.predict(X_te)
                             y_pred_flat = y_pred.ravel() if y_pred.ndim > 1 else y_pred

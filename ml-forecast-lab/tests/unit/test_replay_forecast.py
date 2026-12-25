@@ -509,7 +509,10 @@ class TestHistoryTrim:
             for c in bundle.calls(name):
                 if c["key"].startswith('["get_history"') and c["target"] == "db":
                     df = replay._rows_to_history_frame(c["response"])
-                    assert df.empty or df["ds"].min() >= floor, name
+                    # v2.63.0: only the newest row below the floor is kept
+                    # (the state at the window start, see RecordingHistoryDB).
+                    below = df[df["ds"] < floor]["ds"].tolist()
+                    assert below in ([], [old.max()]), name
         assert _replay(bundle._files and _write(tmp_path, payload, "b2.zip")).matches
 
 
