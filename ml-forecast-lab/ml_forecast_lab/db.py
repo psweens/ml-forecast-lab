@@ -610,7 +610,7 @@ class HistoryDB:
                 n_dropped += 1
                 continue
             target_str = ts.strftime("%Y-%m-%d %H:%M:%S")
-            lead_min = int((ts - issued_at).total_seconds() / 60)
+            lead_min = self.lead_minutes(issued_at, ts)
             upper_val = float(upper_bounds[i]) if upper_bounds is not None else None
             lower_val = float(lower_bounds[i]) if lower_bounds is not None else None
             # Drop a non-finite / absurd band to NULL rather than the whole row
@@ -650,6 +650,17 @@ class HistoryDB:
             logger.error(f"Error logging forecast for {experiment}: {e}", exc_info=True)
             self.conn.rollback()
             return 0
+
+    @staticmethod
+    def lead_minutes(issued_at, target) -> int:
+        """Whole minutes from the instant a forecast was issued to the start
+        of a target interval: the ``lead_minutes`` a forecast_log row stores.
+
+        v2.60.0: the band lookup calls this too. It used to measure from the
+        start of the interval before the first step, which put every step one
+        lead bucket later than the bucket its own errors were logged under.
+        """
+        return int((target - issued_at).total_seconds() / 60)
 
     def probe_forecast_rows(
         self,
@@ -716,6 +727,7 @@ class HistoryDB:
         interval_sec: int,
         since_str: Optional[str] = None,
         increment: bool = False,
+        complete_only: bool = False,
     ) -> bool:
         """(Re)build the indexed TEMP table the analytics joins read from.
 
@@ -739,6 +751,13 @@ class HistoryDB:
         starting at the last reading before ``since_str``; the raw grid's
         ``SUBSTR`` filter still reads the whole table.
 
+        ``complete_only`` (v2.60.0) leaves out the bin that holds the latest
+        stored reading: it is still being filled, so its mean, or its use
+        so far, is not yet the value a forecast of that interval is scored
+        against. A bin counts as finished once a reading at or after its
+        end is stored. A clock test is not enough: between a bin's end and
+        the next history fetch the table holds only part of it.
+
         Callers run under ``self._lock`` (single shared connection), so
         the fixed table names cannot race. Returns False on failure —
         callers should bail out with their empty-result shape. The temp
@@ -758,11 +777,15 @@ class HistoryDB:
                 self._materialise_net_increments(
                     cursor, actuals_table, interval_sec, since_str,
                 )
+                if complete_only:
+                    self._drop_bin_in_progress(cursor, "_mlfl_actuals_vals_tmp")
                 return True
             if increment:
                 self._materialise_actuals_increments(
                     cursor, actuals_table, interval_sec, since_str,
                 )
+                if complete_only:
+                    self._drop_bin_in_progress(cursor, "_mlfl_actuals_vals_tmp")
                 return True
             since_sql = "WHERE SUBSTR(ds, 1, 19) >= ?" if since_str else ""
             since_params = (since_str,) if since_str else ()
@@ -784,10 +807,21 @@ class HistoryDB:
                 "CREATE INDEX _mlfl_actuals_grid_tmp_idx "
                 "ON _mlfl_actuals_grid_tmp(grid_dt)"
             )
+            if complete_only:
+                self._drop_bin_in_progress(cursor, "_mlfl_actuals_grid_tmp")
             return True
         except sqlite3.Error as e:
             logger.warning(f"Failed to build temp actuals grid: {e}")
             return False
+
+    @staticmethod
+    def _drop_bin_in_progress(cursor, relation: str) -> None:
+        """Remove the latest bin of a temp actuals table (see
+        ``_materialise_actuals_grid``, ``complete_only``)."""
+        cursor.execute(
+            f"DELETE FROM {relation} "
+            f"WHERE grid_dt = (SELECT MAX(grid_dt) FROM {relation})"
+        )
 
     # A drop to below this fraction of the previous reading is a counter
     # restart (daily reset, meter swap, device reboot); a smaller drop is
@@ -1118,7 +1152,7 @@ class HistoryDB:
         # it onto the indexed temp table.
         if not self._materialise_actuals_grid(
             cursor, actuals_table, interval_sec, cutoff_str,
-            increment=increment,
+            increment=increment, complete_only=True,
         ):
             return {"error": "could not build actuals grid"}
 
@@ -1943,7 +1977,7 @@ class HistoryDB:
         # get_forecast_accuracy's increment mode.
         if not self._materialise_actuals_grid(
             cursor, actuals_table, interval_sec, cutoff_str,
-            increment=source_is_cumulative,
+            increment=source_is_cumulative, complete_only=True,
         ):
             return {"error": "could not build actuals grid"}
         if source_is_cumulative:
@@ -2137,6 +2171,11 @@ class HistoryDB:
             Minimum residuals per lead bucket before reporting a
             quantile; buckets below this are omitted and the caller
             falls back (see ``fallback_quantile`` in the return dict).
+        model_version : str, optional
+            Restrict to one retrain of the model. The published band
+            leaves this unset (v2.60.0) so that every lead is sized from
+            all retrains inside the lookback window; a single retrain
+            has errors only at the leads that have elapsed since it.
         source_is_cumulative : bool
             The experiment's target is a cumulative counter. Its
             forecast_log rows hold per-interval deltas while the actuals
@@ -2149,9 +2188,10 @@ class HistoryDB:
         signed : bool
             Also return the calibration pairs themselves, as
             ``signed_residuals``: a list of ``[predicted, actual −
-            predicted]`` from the same cohorts the quantiles use. The
-            asymmetric band is built from these (v2.58.0); the absolute
-            quantiles are returned either way.
+            predicted, lead_bucket]`` from the rows the quantiles use.
+            The asymmetric band is built from these (v2.58.0; the lead
+            bucket from v2.60.0); the absolute quantiles are returned
+            either way.
 
         Returns
         -------
@@ -2163,6 +2203,8 @@ class HistoryDB:
             ``sample_counts``: {lead_bucket: int}
             ``total_samples``: int
             ``level``: float (echoed)
+            ``versions``: int, the number of (model, version) pairs the
+                residuals come from
         """
         cursor = self.conn.cursor()
         interval_sec = max(60, int(interval_minutes) * 60)
@@ -2198,13 +2240,6 @@ class HistoryDB:
             params.append(model_version)
         model_filter = ("AND " + " AND ".join(_clauses)) if _clauses else ""
 
-        # v2.34.0: SELECT now carries (model_name, model_version) so
-        # the Python aggregation below can partition residuals by
-        # cohort and pick one winning cohort per lead bucket.
-        # Conformal quantiles calibrated against mixed-cohort residuals
-        # don't correspond to any actually-published band; the bands
-        # the user sees on the chart come from one specific weight
-        # regime, so the calibration target should too.
         # v2.41.0 (audit F3): indexed temp table instead of a
         # co-routine CTE re-scanned per forecast row — this call sits on
         # the forecast-publish path, so its cost directly delays sensor
@@ -2212,7 +2247,7 @@ class HistoryDB:
         # previously covered the full max_age retention window.
         if not self._materialise_actuals_grid(
             cursor, actuals_table, interval_sec, cutoff_str,
-            increment=source_is_cumulative,
+            increment=source_is_cumulative, complete_only=True,
         ):
             return {
                 "quantiles": {},
@@ -2266,27 +2301,12 @@ class HistoryDB:
         )
         df = df.dropna(subset=["lead_bucket", "abs_residual"])
 
-        # Pick one cohort per lead_bucket — the one with the most
-        # residuals, breaking ties by newest model_version. Filters
-        # df down to residuals from the winning (lead_bucket, cohort)
-        # combinations before quantile estimation.
-        cohort_counts = (
-            df.groupby(["lead_bucket", "model_name", "model_version"], dropna=False)
-              .size()
-              .reset_index(name="n")
-              .sort_values(
-                  ["lead_bucket", "n", "model_version"],
-                  ascending=[True, False, False],
-              )
-        )
-        winners = cohort_counts.drop_duplicates("lead_bucket")[
-            ["lead_bucket", "model_name", "model_version"]
-        ]
-        df = df.merge(
-            winners,
-            on=["lead_bucket", "model_name", "model_version"],
-            how="inner",
-        )
+        # v2.60.0: every row the filters admit is used. From v2.34.0 one
+        # (model, version) was kept per lead bucket, so widening the filter
+        # to all versions of a model still sized each lead from a single
+        # retrain. An error's size depends far more on its lead than on
+        # which retrain of the same model made it: a version that has run
+        # for eight hours has no errors at all beyond eight hours ahead.
 
         # Coverage of a |residual| band equals the quantile level itself
         # (see docstring) — use `level` directly, with a light
@@ -2316,11 +2336,14 @@ class HistoryDB:
             "sample_counts": {int(k): int(v) for k, v in counts.items()},
             "total_samples": int(len(df)),
             "level": level,
+            "versions": int(
+                df[["model_name", "model_version"]].drop_duplicates().shape[0]
+            ),
         }
         if signed:
-            pairs = df[["predicted", "signed_residual"]].dropna()
+            pairs = df[["predicted", "signed_residual", "lead_bucket"]].dropna()
             result["signed_residuals"] = [
-                [float(p), float(r)] for p, r in pairs.to_numpy()
+                [float(p), float(r), int(b)] for p, r, b in pairs.to_numpy()
             ]
         return result
 
@@ -2424,7 +2447,7 @@ class HistoryDB:
         # never match).
         if not self._materialise_actuals_grid(
             cursor, actuals_table, interval_sec, cutoff_str,
-            increment=source_is_cumulative,
+            increment=source_is_cumulative, complete_only=True,
         ):
             return {
                 "by_lead": {"lead_minutes": [], "coverage": [], "n": []},

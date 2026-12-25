@@ -12,6 +12,10 @@ repair against the stored kW statistics and stopped compiling them.
 These tests pin both halves of the fix: an inconclusive lookup (absent,
 ``unavailable`` without a unit, or raising) is never cached as "", and the
 last resolved unit is persisted so a fresh process can fall back to it.
+
+v2.60.0: the ``_cumulative`` sensor of a power target carries the matching
+energy unit (kW → kWh). It follows the same lookup and the same fallback,
+which ``_publish`` checks on every call.
 """
 from __future__ import annotations
 
@@ -27,6 +31,8 @@ from ml_forecast_lab.config import ExperimentCfg
 from ml_forecast_lab.main import MLForecastLabApp
 
 ENTITY = "sensor.pv_power"
+TOTAL = "sensor.mlfl_solar_cumulative"
+ENERGY_UNIT = {"kW": "kWh", "W": "Wh"}
 
 
 class _StubHA:
@@ -103,9 +109,15 @@ def _publish(app):
         exp_cfg=_exp(), y_pred=y, ds_future=ds,
         model_name="nlinear", last_trained_iso="2026-10-25T00:00:00Z",
     ))
-    units = [a.get("unit_of_measurement") for _, _, a in app.ha_interface.captured]
+    by_entity = {
+        entity_id: a.get("unit_of_measurement")
+        for entity_id, _, a in app.ha_interface.captured
+    }
+    total_unit = by_entity.pop(TOTAL)
+    units = set(by_entity.values())
     assert units, "expected at least one sensor published"
-    return set(units)
+    assert {total_unit} == {ENERGY_UNIT.get(u, u) for u in units}
+    return units
 
 
 def _retrain(app):

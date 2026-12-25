@@ -5,6 +5,10 @@ inherit the target sensor's own ``unit_of_measurement`` from HA. An
 explicit ``units`` in the experiment config always wins. These tests
 drive the real ``_publish_forecast_sensors`` against a stub HA interface
 and assert the ``unit_of_measurement`` that lands on every sensor.
+
+v2.60.0: the ``_cumulative`` sensor of a power target (W, kW) carries the
+matching energy unit (Wh, kWh), derived from the same resolved unit;
+``_publish`` checks it on every call and returns the other sensors' units.
 """
 from __future__ import annotations
 
@@ -16,6 +20,9 @@ import pytest
 
 from ml_forecast_lab.main import MLForecastLabApp
 from ml_forecast_lab.config import ExperimentCfg
+
+TOTAL = "sensor.mlfl_solar_cumulative"
+ENERGY_UNIT = {"kW": "kWh", "W": "Wh"}
 
 
 class _StubHA:
@@ -84,7 +91,14 @@ def _publish(app, exp):
         exp_cfg=exp, y_pred=y, ds_future=ds,
         model_name="nlinear", last_trained_iso="2026-06-12T00:00:00Z",
     ))
-    return [a.get("unit_of_measurement") for _, _, a in app.ha_interface.captured]
+    units, total_unit = [], None
+    for entity_id, _, a in app.ha_interface.captured:
+        if entity_id == TOTAL:
+            total_unit = a.get("unit_of_measurement")
+        else:
+            units.append(a.get("unit_of_measurement"))
+    assert {total_unit} == {ENERGY_UNIT.get(u, u) for u in units}
+    return units
 
 
 def test_explicit_units_win_and_skip_ha_lookup():

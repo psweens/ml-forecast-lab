@@ -9,7 +9,9 @@ answers that agree. These tests pin that the cumulative curve is built from
 the published slot forecast and nothing else:
 
 - within a local day each cumulative point is the previous one plus that
-  interval's forecast, starting from today's reading of the counter;
+  interval's forecast, starting from today's reading of the counter (plus,
+  since v2.60.0, the interval between the reading and the first slot, which
+  has no slot of its own and is valued at the first slot's rate);
 - the curve restarts from zero at local midnight, on both sides of a clock
   change, not at UTC midnight;
 - the sensor's state is the projected end-of-today total;
@@ -44,7 +46,7 @@ class _StubHA:
         return self.seed if entity_id == ENTITY else default
 
 
-def _publish(tmp_path, first_utc, periods=96, seed=12.5, **exp_kw):
+def _publish(tmp_path, first_utc, periods=96, seed=12.5, issued=None, **exp_kw):
     exp = ExperimentCfg(
         name=EXP, target_entity=ENTITY, interval_minutes=30,
         future_periods=periods, publish_prefix="mlfl_", publish_name=EXP,
@@ -62,6 +64,8 @@ def _publish(tmp_path, first_utc, periods=96, seed=12.5, **exp_kw):
     asyncio.run(app._publish_forecast_sensors(
         exp_cfg=exp, y_pred=y, ds_future=ds, model_name="lightgbm",
         last_trained_iso="2026-10-01T00:00:00Z",
+        issued_at=(pd.Timestamp(issued, tz="UTC").to_pydatetime()
+                   if issued else None),
     ))
     return app.ha_interface.captured, y, ds
 
@@ -82,7 +86,9 @@ class TestDailyResettingTarget:
 
     @pytest.fixture
     def published(self, tmp_path, monkeypatch):
-        # Issued at 19:30 local on a winter-time day.
+        # Issued at 19:30 local on a winter-time day: the reading covers
+        # the day up to 19:30 and the first slot starts at 20:00, so the
+        # half hour between them has no slot of its own.
         import ml_forecast_lab.main as M
 
         class _Clock(M.datetime):
@@ -109,7 +115,9 @@ class TestDailyResettingTarget:
         slots = _slots(captured)
         local_day = ts.tz_convert(TZ).date
         assert attrs["seeded_with"] == pytest.approx(12.5)
-        assert cum[0] == pytest.approx(12.5 + slots[0], abs=2e-4)
+        # v2.60.0: the reading, the half hour before the first slot at the
+        # first slot's rate, then the first slot.
+        assert cum[0] == pytest.approx(12.5 + slots[0] + slots[0], abs=2e-4)
         firsts = [i for i in range(1, len(cum)) if local_day[i] != local_day[i - 1]]
         assert len(firsts) == 2
         for i in firsts:
@@ -120,8 +128,15 @@ class TestDailyResettingTarget:
         state, attrs, ts, cum = _curve(captured)
         slots = _slots(captured)
         today = ts.tz_convert(TZ).date == ts.tz_convert(TZ).date[0]
-        assert float(state) == pytest.approx(12.5 + slots[today].sum(), abs=1e-3)
+        assert float(state) == pytest.approx(
+            12.5 + slots[0] + slots[today].sum(), abs=1e-3)
         assert attrs["end_of_today_value"] == pytest.approx(float(state))
+
+    def test_issued_as_the_first_slot_starts_adds_nothing_before_it(self, tmp_path):
+        captured, y, ds = _publish(
+            tmp_path, "2026-11-10 20:00", issued="2026-11-10 20:00", **self.KW)
+        _, _, _, cum = _curve(captured)
+        assert cum[0] == pytest.approx(12.5 + _slots(captured)[0], abs=2e-4)
 
     def test_day_totals_equal_the_sum_of_the_days_slots(self, published):
         captured, y, ds = published
@@ -137,7 +152,7 @@ class TestDailyResettingTarget:
 class TestResetFollowsLocalMidnight:
     def test_summer_time_reset_is_at_2300_utc(self, tmp_path):
         captured, y, ds = _publish(
-            tmp_path, "2026-10-20 18:00", periods=24,
+            tmp_path, "2026-10-20 18:00", periods=24, issued="2026-10-20 18:00",
             source_is_cumulative=True, reset_daily=True,
         )
         _, _, ts, cum = _curve(captured)
@@ -150,7 +165,7 @@ class TestResetFollowsLocalMidnight:
     def test_the_25_hour_day_is_one_day(self, tmp_path):
         # Local day 2026-10-25 runs 23:00 UTC on the 24th to 00:00 UTC on the 26th.
         captured, y, ds = _publish(
-            tmp_path, "2026-10-24 22:00", periods=60,
+            tmp_path, "2026-10-24 22:00", periods=60, issued="2026-10-24 22:00",
             source_is_cumulative=True, reset_daily=True,
         )
         _, _, ts, cum = _curve(captured)

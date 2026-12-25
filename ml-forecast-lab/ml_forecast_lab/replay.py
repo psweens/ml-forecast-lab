@@ -166,6 +166,9 @@ def _conformal_key(*args, **kwargs) -> str:
     # asymmetric band.
     if not params.get("signed"):
         params.pop("signed", None)
+    # v2.60.0: the band query names no model_version (all retrains). A
+    # bundle from v2.59.0 or earlier recorded it for one retrain, so its
+    # band replays as UnrecordedCall; the stages before it still compare.
     return _key("get_conformal_quantiles",
                 json.dumps(params, sort_keys=True, default=str))
 
@@ -869,7 +872,7 @@ async def _run_forecast(app, entry: dict, now: datetime) -> dict:
         try:
             out["bands"] = await app._conformal_bands(
                 exp_cfg, fc.y_pred, fc.ds_future, fc.model_name,
-                entry.get("model_version"),
+                issued_at=now,
             )
         except Exception as e:
             out["bands_error"] = f"{type(e).__name__}: {e}"

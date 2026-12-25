@@ -1,7 +1,9 @@
 # Statistical-validity audit (v2.59.0, 2026-12)
 
-**Status:** Open. Findings and failing tests only; no product code has changed.
-Each finding names a fix direction, not a design.
+**Status:** Open. Findings 1, 2 and 10 to 14 were fixed in v2.60.0
+([bands and published totals](2026-12-bands-and-published-totals.md)); the
+rest are pinned by failing tests and unfixed. Each open finding names a fix
+direction, not a design.
 
 The audit looked for defects that raise no error but make a forecast, band,
 accuracy figure or benchmark ranking wrong. It covered leakage, cumulative
@@ -15,7 +17,7 @@ the marker in the same change as the fix. To see the failures:
 
 ```bash
 cd ml-forecast-lab/
-python -m pytest tests/unit/test_audit_intervals.py --runxfail -v
+python -m pytest tests/unit/test_audit_baselines.py --runxfail -v
 ```
 
 Every test was also run against a small trial fix for its own defect, and passes
@@ -37,6 +39,8 @@ idle interval means.
 
 ### 1. Band after a retrain (high)
 
+**Fixed in v2.60.0.** See [bands and published totals](2026-12-bands-and-published-totals.md).
+
 After each retrain (daily by default) the band is sized only from errors made since that retrain, which exist only for the short lead times that have already passed, and is then used for the whole day ahead. The band is far too narrow for most of every day.
 
 - **Measured:** House-load-like target, identical model before and after a daily 21:00 retrain: the 80% band held 54% of outcomes, against 78% with no retrain. Same comparison: outdoor temperature 55% v 81%, solar 66% v 81%, hot water 64% v 87%.
@@ -45,6 +49,8 @@ After each retrain (daily by default) the band is sized only from errors made si
 - **Tests:** `test_audit_intervals.py::TestBandAfterRetrain::test_the_band_keeps_its_coverage_after_a_retrain`, `test_audit_intervals.py::TestBandAfterRetrainInAQuietPeriod::test_a_quiet_night_does_not_erase_the_band_at_the_peak`
 
 ### 2. Cumulative sensor of a power target (high)
+
+**Fixed in v2.60.0.** See [bands and published totals](2026-12-bands-and-published-totals.md).
 
 For sensors measured in kW or W, the published cumulative forecast adds up the power values without multiplying by the interval length, and labels the sum kW or W. It reads 2 times the real energy at 30 minutes, 4 times at 15 and 12 times at 5.
 
@@ -120,6 +126,8 @@ Some neural backends divide each input by its spread over the past day. Inputs t
 
 ### 10. Benchmark deletes the production forecast log (medium)
 
+**Fixed in v2.60.0.** See [bands and published totals](2026-12-bands-and-published-totals.md).
+
 Running a benchmark on an experiment in production deletes the publishing model's logged forecasts as soon as any other backend leads the table, even briefly. That loses its accuracy history for good and leaves its 80% band without calibration for some hours.
 
 - **Measured:** Real benchmark, LightGBM promoted, evaluated first and winner again: 11,520 logged rows fell to 0 because XGBoost led midway. In a simulation the band half an hour later was 0.05 wide instead of 0.17 and covered 12% of the next day instead of 54%; it had recovered by 3 hours.
@@ -128,6 +136,8 @@ Running a benchmark on an experiment in production deletes the publishing model'
 - **Tests:** `test_audit_tuning_and_parity.py::TestBenchmarkKeepsTheProductionLog::test_kept_when_another_model_tops_the_table`, `test_audit_tuning_and_parity.py::TestBenchmarkKeepsTheProductionLog::test_kept_when_the_promoted_model_wins_again`
 
 ### 11. Asymmetric band and lead time (medium)
+
+**Fixed in v2.60.0.** See [bands and published totals](2026-12-bands-and-published-totals.md).
 
 For targets marked non-negative or cumulative, the band is as wide for the next interval as for one a day ahead. Where the forecast error grows with lead time, the next-interval band is far too wide and the day-ahead band too narrow.
 
@@ -138,6 +148,8 @@ For targets marked non-negative or cumulative, the band is as wide for the next 
 
 ### 12. Symmetric band read one lead late (medium)
 
+**Fixed in v2.60.0.** See [bands and published totals](2026-12-bands-and-published-totals.md).
+
 Each step of a symmetric band takes its width from the errors of the step after it, so the next-interval band is too wide. The last step finds no errors of its own and gets an all-leads average, which is too narrow.
 
 - **Measured:** Hourly random-walk sensor, issue time varying within the hour: the next-step band was 1.56 times the right width (93% coverage) and the last step 0.68 times (57%). For an outdoor-temperature-like half-hourly sensor: 94% and 66%, with 80-84% between.
@@ -147,6 +159,8 @@ Each step of a symmetric band takes its width from the errors of the step after 
 
 ### 13. Interval in progress scored as complete (medium)
 
+**Fixed in v2.60.0.** See [bands and published totals](2026-12-bands-and-published-totals.md).
+
 For cumulative counters, the interval still running is compared with its full forecast, which looks like a shortfall. In the day after each retrain this lowers the displayed coverage figure and widens the band; the accuracy sensor is hardly affected.
 
 - **Measured:** House-load-like counter with correctly calibrated bands, updates 3 min into each interval: displayed coverage 51% / 66% / 74% / 79% at 3 / 6 / 12 / 23 h after a retrain, against 77% / 79% / 80% / 83% without the running interval. Accuracy sensor after two weeks: 0.0551 against 0.0550 kWh.
@@ -155,6 +169,8 @@ For cumulative counters, the interval still running is compared with its full fo
 - **Tests:** `test_audit_intervals.py::TestIntervalInProgress::test_a_perfect_forecast_gets_a_band_without_width`, `test_audit_intervals.py::TestIntervalInProgress::test_a_perfect_forecast_has_full_coverage`, `test_audit_intervals.py::TestIntervalInProgress::test_a_perfect_forecast_has_no_error`
 
 ### 14. End-of-today total and the current interval (low)
+
+**Fixed in v2.60.0.** See [bands and published totals](2026-12-bands-and-published-totals.md).
 
 For daily-reset counters, the projected end-of-today total leaves out whatever is used between now and the start of the next interval, so it is always slightly low. When the counter has been quiet for one to two intervals it can instead count an interval that is already over.
 
@@ -405,7 +421,8 @@ Found while checking the entries above and looked at once.
   finding 1.
 - The all-versions band query (`db.py:2263`) keeps one retrain per lead rather
   than pooling them. Widening to it as it stands reached 74% coverage on a
-  temperature-like target, against 81% with retrains pooled.
+  temperature-like target, against 81% with retrains pooled. Fixed in v2.60.0
+  with finding 1.
 - Bands use the plain sample quantile (`db.py:2293`, `benchmark/horizon.py:365`).
   By calculation an 80% band covers about 75% at the minimum of 10 errors per
   lead.

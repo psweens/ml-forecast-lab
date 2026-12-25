@@ -324,7 +324,7 @@ Each captured trajectory covers only the times the source itself forecast: where
 |---|---|---|---|
 | `conformal_coverage` | float in (0, 1) | `0.8` | Nominal coverage of the prediction interval. Default 0.8 publishes `_upper_80` / `_lower_80` companion sensors. Raise to 0.9 if downstream automations need wider safety margins; lower to 0.5 for diagnostic plots. |
 | `interval_method` | `auto` / `symmetric` / `asymmetric` | `auto` | Shape of the prediction interval. `symmetric` publishes the forecast ± one width. `asymmetric` publishes separate lower and upper edges, for values that cannot go below zero and occasionally spike. `auto` uses `asymmetric` when `source_is_cumulative` or `target_is_nonnegative` is set, `symmetric` otherwise. |
-| `clear_forecast_log_on_retrain` | bool | `true` | Whether to prune forecast-log rows older than the latest retrain when a champion is promoted. Keeps stability metrics honest — set `false` only if you want to preserve full history for offline analysis. |
+| `clear_forecast_log_on_retrain` | bool | `true` | Whether other models' logged forecasts are cleared when you promote a model, or when a finished benchmark changes the best model. The log of the model that publishes (the promoted model, else the benchmark's best) is always kept: its band and accuracy figures are built from it. Set `false` only if you want to keep every model's history for offline analysis. |
 
 #### How the conformal bands are calibrated
 
@@ -335,7 +335,10 @@ trades the formal coverage guarantee for zero retraining cost:
 
 - **Calibration set.** Per-lead absolute residuals from the deployed
   `(forecast, actual)` pairs in `forecast_log`, capped at the most
-  recent 14 days.
+  recent 14 days, from every retrain of the publishing model in that
+  time. An interval is used once it has finished, that is once a
+  reading at or after its end has been stored; the interval still in
+  progress is not compared with its forecast.
 - **Cumulative sources.** When `source_is_cumulative` is true the
   forecast is a per-interval increment, so each residual compares it
   with that interval's increment, built the way training builds its
@@ -354,7 +357,10 @@ trades the formal coverage guarantee for zero retraining cost:
   absolute-residual band, coverage equals the quantile level directly.
   (Before v2.41.0 the `(1 − α/2)` signed-residual rule was applied to
   `|residual|`, so nominal-80% bands realised ~90% coverage and were
-  ~1.5× wider than calibrated.)
+  ~1.5× wider than calibrated.) A step's lead is the time from the
+  moment the forecast is issued to the start of that step's interval,
+  and each step takes the quantile of the errors logged at the same
+  lead.
 - **Asymmetric band.** With `interval_method: asymmetric` (the `auto`
   choice for non-negative targets) the band is not centred on the
   forecast. Past errors are kept with their sign and grouped by how large
@@ -363,26 +369,36 @@ trades the formal coverage guarantee for zero retraining cost:
   band that sits just above zero, and a high forecast gets a wide one that
   reaches further up than down. The lower edge is held at zero only where
   it would otherwise be negative. Until about 30 errors have been
-  collected the symmetric band is published.
-- **Cohort filtering.** Quantiles are filtered to the current
-  `(model_name, model_version)` so the band width reflects the
-  champion's actual behaviour, not a previous version's. If the
-  current version has fewer than 10 residuals (cold-start right after
-  a retrain), the query falls back to pooling all versions of the
-  same model so bands don't silently disappear.
+  collected the symmetric band is published. Lead time is allowed for
+  as well: each past error is divided by the usual size of an error at
+  its lead, and the edges for a new step are multiplied by the usual
+  size at that step's lead, so the band widens along the forecast where
+  the errors do.
+- **Retrains are pooled.** The errors of every retrain of the same
+  model inside the 14 days count alike. An error's size depends far
+  more on how far ahead the forecast was than on which retrain made it,
+  and a retrain that is a few hours old has no errors at all for the
+  steps further ahead than that. (From v2.24.0 to v2.59.0 only the
+  current retrain's errors were used, so with a daily retrain most of
+  the forecast took one width from the shortest leads, and a nominal
+  80% band held roughly 55–65% of readings.)
 
 **Behaviour across retrains:**
 
-- **Same champion, new weights** (e.g. the 24h auto-retrain).
-  `model_version` bumps. The cohort filter discards previous-version
-  residuals, so the effective calibration window collapses to "since
-  the last retrain". Bands typically widen for ~10 forecast cycles
-  while the new buffer fills, then settle.
+- **Same champion, new weights** (e.g. the 24h auto-retrain). Nothing
+  restarts: the new weights' forecasts join the same 14-day window. If
+  a retrain changes how accurate the model is (new covariates, changed
+  settings), the band follows over the next 14 days.
 - **Champion change.** `forecast_log` rows from the previous champion
-  are deleted (`clear_forecast_log_on_retrain` controls this, default
-  on). Calibration restarts from scratch. The cold-start chip in the
+  are deleted when you promote another model
+  (`clear_forecast_log_on_retrain` controls this, default on).
+  Calibration restarts from scratch. The cold-start chip in the
   Forecast Accuracy tab shows "Calibrating · N of M residuals" until
-  the new champion has enough samples.
+  the new champion has enough samples. Over the first day, the steps
+  further ahead than the new model has been forecasting have no errors
+  of their own yet and take the width of the steps that do, which is
+  usually too narrow. Running a benchmark does not clear the promoted
+  model's log.
 
 **When the bands lie.** Split CP assumes the calibration residuals
 are exchangeable with the test residuals. Household sensors routinely
@@ -409,7 +425,7 @@ When an experiment is in `mode: production`, the app publishes the following sen
 |---|---|---|
 | `sensor.mlfl_<name>_forecast` | The next interval's forecast value. | Attributes include the full future curve as a list of `{datetime, value}` pairs. |
 | `sensor.mlfl_<name>_interval` | The next interval's value, expressed as a per-interval increment. | Published only when `source_is_cumulative` is true (otherwise identical to `_forecast`). |
-| `sensor.mlfl_<name>_cumulative` | The integrated forecast curve. Resets at local midnight when `source_is_cumulative` and `reset_daily` are both true, starting from today's use so far (after `load_subtract`, when set); otherwise a `cumsum` anchored at zero. | Useful for daily-budget automations (EV planning, hot-water tank pre-heat). Shows `unknown` with `status: signed_predictions` when the forecast dips below zero, because a running total of signed values drifts; for targets that can't be negative (solar power, demand) set `target_is_nonnegative: true`. |
+| `sensor.mlfl_<name>_cumulative` | The integrated forecast curve. Resets at local midnight when `source_is_cumulative` and `reset_daily` are both true, starting from today's use so far (after `load_subtract`, when set) and adding what is forecast from now on; otherwise a running total over the forecast window, starting at zero. For a target in W, kW or MW that total is the energy of the forecast, in Wh, kWh or MWh. | Useful for daily-budget automations (EV planning, hot-water tank pre-heat). Shows `unknown` with `status: signed_predictions` when the forecast dips below zero, because a running total of signed values drifts; for targets that can't be negative (solar power, demand) set `target_is_nonnegative: true`. |
 | `sensor.mlfl_<name>_upper_<pct>` | Upper conformal band at the `<pct>` coverage level (default `80`). | Renamed to match `conformal_coverage` — e.g. `_upper_90` if you set `0.9`. Shows `unknown` with `status: no_conformal_bands` until enough residuals have been calibrated; cold-start may take ~10 forecast cycles. |
 | `sensor.mlfl_<name>_lower_<pct>` | Lower conformal band. | As above. |
 | `sensor.mlfl_<name>_forecast_accuracy` | Mean absolute error of the next-interval forecast over the last 30 days. Per interval when `source_is_cumulative` is true. | Recomputed on every forecast publish. Attributes carry the full lead-time curve (`lead_hours`, `mae`, `rmse`, `sample_count`) and the first-versus-latest revision MAE. `status` reads `accumulating` until a next-interval forecast has been scored. |
@@ -574,7 +590,7 @@ on the solar experiment. The gate zeros production forecasts whenever past `clea
 
 ### "Database not available" on the Forecast Accuracy tab
 
-The SQLite forecast log is empty — either a fresh install, or `clear_forecast_log_on_retrain` just pruned everything. Wait one or two production cycles after a promote / retrain.
+The SQLite forecast log is empty — either a fresh install, or you have just promoted a different model and `clear_forecast_log_on_retrain` cleared the previous one's forecasts. Wait one or two production cycles.
 
 ### Forecasts collapse to a flat line
 

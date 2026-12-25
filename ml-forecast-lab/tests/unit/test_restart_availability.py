@@ -388,7 +388,9 @@ class TestUnknownSensors:
         state, attrs = app.ha_interface.posted("_cumulative")["sensor.mlfl_solar_cumulative"]
         assert state == "unknown"
         assert attrs["status"] == "signed_predictions"
-        assert attrs["unit_of_measurement"] == "kW"
+        # v2.60.0: the unit the total has when there is one, so the unit
+        # does not change when the forecast next stays above zero.
+        assert attrs["unit_of_measurement"] == "kWh"
 
     def test_uncalibrated_bands_post_unknown_at_the_configured_level(self):
         app = _make_app()
@@ -405,7 +407,9 @@ class TestUnknownSensors:
         app = _make_app()
         _publish(app, _exp())
         state, attrs = app.ha_interface.posted()["sensor.mlfl_solar_cumulative"]
-        assert float(state) == pytest.approx(6.0)
+        # v2.60.0: 1 + 2 + 3 kW over half-hour intervals is 3 kWh.
+        assert float(state) == pytest.approx(3.0)
+        assert attrs["unit_of_measurement"] == "kWh"
         assert "status" not in attrs
 
     def test_payloads_kept_and_failure_reported(self):

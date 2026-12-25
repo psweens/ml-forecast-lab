@@ -16,6 +16,13 @@ from past signed errors made when the forecast was of similar size.
   the symmetric band until enough errors are calibrated;
 - the calibration query returns the signed pairs on request and is
   otherwise unchanged, as is its replay key.
+
+v2.60.0: the band took no account of lead time, so where errors grow along
+the horizon it was as wide for the next interval as for the last. Each pair
+now carries the lead it was logged at; ``level_conditioned_offsets`` divides
+an error by the usual size of an error at its lead and multiplies a new
+forecast's offsets by the usual size at its own. Coverage by lead through
+the publisher is pinned in ``test_audit_intervals.py``.
 """
 from __future__ import annotations
 
@@ -132,7 +139,7 @@ def _bands(exp, response, y_pred):
     app = MLForecastLabApp()
     app.history_db = _DB(response)
     out = asyncio.run(app._conformal_bands(
-        exp, np.asarray(y_pred, dtype=np.float32), _future(len(y_pred)), "lightgbm", "v1",
+        exp, np.asarray(y_pred, dtype=np.float32), _future(len(y_pred)), "lightgbm",
     ))
     return out, app.history_db.calls
 
@@ -182,6 +189,90 @@ class TestBandConstruction:
         bands, _ = _bands(_exp(source_is_cumulative=True, reset_daily=True), resp, self.Y)
         np.testing.assert_allclose(bands.upper, np.asarray(self.Y) + 1.0, rtol=1e-6)
 
+    def test_pairs_with_their_lead_widen_the_band_along_the_horizon(self):
+        """v2.60.0: the same forecast at every step, errors four times the
+        size at the last lead of the horizon as at the first."""
+        rng = np.random.default_rng(0)
+        leads = np.repeat(np.arange(4) * INTERVAL, 500)
+        spread = np.repeat([0.1, 0.2, 0.3, 0.4], 500)
+        pairs = np.column_stack([
+            np.ones(len(leads)), rng.normal(0, spread), leads,
+        ])
+        resp = {"quantiles": {}, "fallback_quantile": 1.0, "total_samples": len(pairs),
+                "signed_residuals": pairs.tolist()}
+        bands, _ = _bands(_exp(target_is_nonnegative=True), resp, [1.0] * 4)
+        width = bands.upper - bands.lower
+        np.testing.assert_allclose(width / width[0], [1, 2, 3, 4], rtol=0.15)
+        # 80% of a normal error lies within 1.28 spreads of the forecast.
+        np.testing.assert_allclose(width / 2, 1.2816 * np.array([0.1, 0.2, 0.3, 0.4]), rtol=0.15)
+
+    def test_pairs_without_a_lead_still_give_a_band(self):
+        """Pairs recorded before v2.60.0 (a replay bundle) have two columns."""
+        bands, _ = _bands(_exp(target_is_nonnegative=True), _response(), self.Y)
+        assert (bands.upper - bands.lower)[1] > 3 * (bands.upper - bands.lower)[0]
+
+
+class TestOffsetsByLead:
+    """v2.60.0: ``lead`` and ``new_lead`` on ``level_conditioned_offsets``."""
+
+    @staticmethod
+    def _errors(spreads, n=2000, seed=1):
+        rng = np.random.default_rng(seed)
+        lead = np.repeat(np.arange(len(spreads)), n)
+        return lead, rng.normal(0, np.repeat(spreads, n))
+
+    def test_offsets_scale_with_the_error_at_each_lead(self):
+        lead, residual = self._errors([0.5, 1.0, 2.0])
+        off = level_conditioned_offsets(
+            np.ones(len(lead)), residual, np.ones(3), LEVELS,
+            lead=lead, new_lead=np.arange(3),
+        )
+        np.testing.assert_allclose(off[:, 1], 1.2816 * np.array([0.5, 1.0, 2.0]), rtol=0.08)
+        np.testing.assert_allclose(off[:, 0], -off[:, 1], rtol=0.15)
+
+    def test_without_leads_every_step_gets_the_pooled_width(self):
+        lead, residual = self._errors([0.5, 1.0, 2.0])
+        off = level_conditioned_offsets(np.ones(len(lead)), residual, np.ones(3), LEVELS)
+        assert np.ptp(off[:, 1]) == 0
+
+    def test_same_error_at_every_lead_leaves_the_offsets_as_they_were(self):
+        lead, residual = self._errors([1.0, 1.0, 1.0])
+        plain = level_conditioned_offsets(np.ones(len(lead)), residual, np.ones(3), LEVELS)
+        by_lead = level_conditioned_offsets(
+            np.ones(len(lead)), residual, np.ones(3), LEVELS,
+            lead=lead, new_lead=np.arange(3),
+        )
+        np.testing.assert_allclose(by_lead, plain, rtol=0.05)
+
+    def test_grouping_by_forecast_size_is_kept(self):
+        predicted, residual = _skewed_pairs()
+        lead = np.arange(len(predicted)) % 4
+        off = level_conditioned_offsets(
+            predicted, residual, np.array([0.3, 3.0]), LEVELS,
+            lead=lead, new_lead=np.array([0, 0]),
+        )
+        assert off[1, 1] > 3 * off[0, 1]
+
+    def test_a_lead_never_seen_or_with_few_errors_takes_the_usual_size_overall(self):
+        lead, residual = self._errors([0.5, 1.0, 2.0])
+        sparse = np.concatenate([lead, [7] * 3])
+        errors = np.concatenate([residual, [50.0, -50.0, 50.0]])
+        off = level_conditioned_offsets(
+            np.ones(len(sparse)), errors, np.ones(2), LEVELS,
+            lead=sparse, new_lead=np.array([7, 99]),
+        )
+        assert off[0, 1] == pytest.approx(off[1, 1])
+        assert 0.5 * 1.2816 < off[0, 1] < 2.0 * 1.2816
+
+    def test_errors_that_are_all_zero_give_no_width(self):
+        """Nothing to divide by: the offsets are those without leads."""
+        n = 200
+        off = level_conditioned_offsets(
+            np.ones(n), np.zeros(n), np.ones(2), LEVELS,
+            lead=np.arange(n) % 2, new_lead=np.arange(2),
+        )
+        np.testing.assert_array_equal(off, 0.0)
+
 
 @pytest.fixture
 def db_with_log(tmp_path):
@@ -213,6 +304,8 @@ class TestCalibrationQuery:
         assert signed == plain
         assert len(pairs) == plain["total_samples"] > 30
         np.testing.assert_allclose(pairs[:, 0], 0.8)
+        # v2.60.0: the lead bucket each error was logged at, one per step.
+        assert sorted(pairs[:, 2]) == [INTERVAL * (k + 1) for k in range(len(pairs))]
         assert (pairs[:, 1] < 0).any() and (pairs[:, 1] > 0).any()
         # Each pair is actual − predicted for a logged target.
         assert set(np.round(pairs[:, 1], 6)) <= set(np.round(actual.values - 0.8, 6))
@@ -230,5 +323,6 @@ class TestReplayKey:
     def test_signed_pairs_survive_the_bundle_codec(self):
         resp = {"quantiles": {30: 1.0}, "fallback_quantile": 1.0,
                 "sample_counts": {30: 5}, "total_samples": 5, "level": 0.8,
-                "signed_residuals": [[0.5, -0.25], [1.5, 2.0]]}
+                "versions": 2,
+                "signed_residuals": [[0.5, -0.25, 30], [1.5, 2.0, 60]]}
         assert replay._decode_conformal(replay._encode_conformal(resp)) == resp

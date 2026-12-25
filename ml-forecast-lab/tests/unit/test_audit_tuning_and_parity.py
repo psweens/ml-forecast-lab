@@ -18,7 +18,8 @@ Production against benchmark:
 
 - ``recency_half_life_days`` weights the production fit as it weights the
   benchmark fit;
-- a benchmark leaves the forecast log of the model that is publishing alone;
+- a benchmark leaves the forecast log of the model that is publishing alone
+  (met since v2.60.0);
 - a channel that was constant over the past window does not distort the
   forecast of a backend with instance normalisation;
 - ``log_transform`` leaves the level of the published forecast unchanged.
@@ -593,12 +594,6 @@ class TestBenchmarkKeepsTheProductionLog:
         )
         return result.best_model_name, before, _rows()
 
-    @pytest.mark.xfail(
-        strict=True, raises=AssertionError,
-        reason="a benchmark deletes the production model's logged forecasts as "
-               "soon as another backend finishes first, even when the "
-               "production model wins again",
-    )
     def test_kept_when_the_promoted_model_wins_again(self, tmp_path, monkeypatch):
         best, before, after = self._logged_after_benchmark(
             tmp_path, monkeypatch, [("other", "high"), ("promoted", "mean")],
@@ -606,11 +601,6 @@ class TestBenchmarkKeepsTheProductionLog:
         _require(best == "promoted", f"{best} topped the table")
         assert after == before
 
-    @pytest.mark.xfail(
-        strict=True, raises=AssertionError,
-        reason="a benchmark that another backend tops deletes the logged "
-               "forecasts of the promoted model, which goes on publishing",
-    )
     def test_kept_when_another_model_tops_the_table(self, tmp_path, monkeypatch):
         best, before, after = self._logged_after_benchmark(
             tmp_path, monkeypatch, [("promoted", "high"), ("other", "mean")],

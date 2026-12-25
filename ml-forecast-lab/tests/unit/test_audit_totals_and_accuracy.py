@@ -4,13 +4,16 @@ Every scenario is built so that the right answer is known in advance: the
 sensor follows a simple rule, the forecast equals what the sensor then does,
 and so a total must equal the day's use and an error must be zero.
 
+Fixed in v2.60.0 (live up to v2.59.0):
+
+- ``sensor.mlfl_<name>_cumulative`` added up power values without the interval
+  length, so a constant 2 kW day read 96 kW at 30 minutes and 192 at 15.
+- The end-of-today total of a daily-reset counter left out the use between
+  the issue time and the next grid bin, and counted slots that were already
+  over on top of a reading that included them.
+
 Defects pinned (all live in v2.59.0; each is an ``xfail`` until it is fixed):
 
-- ``sensor.mlfl_<name>_cumulative`` adds up power values without the interval
-  length, so a constant 2 kW day reads 96 kW at 30 minutes and 192 at 15.
-- The end-of-today total of a daily-reset counter leaves out the use between
-  the issue time and the next grid bin, and counts slots that are already
-  over on top of a reading that includes them.
 - The same total ends the day at midnight in the app's own ``timezone``,
   which ships as UTC, although Home Assistant's zone is known.
 - Daily running-total accuracy cuts every day in the window with today's UTC
@@ -246,9 +249,6 @@ def _publish_constant(monkeypatch, value, units, interval):
 
 
 class TestRunningTotalOfAPowerForecast:
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "The running total of a power forecast adds the kW or W values without "
-        "the interval length and is published in a power unit."))
     @pytest.mark.parametrize("value,units,interval", [
         (2.0, "kW", 30), (2.0, "kW", 5), (2000.0, "W", 30),
     ])
@@ -259,9 +259,21 @@ class TestRunningTotalOfAPowerForecast:
         )
         assert unit in ("kWh", "Wh")
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "The running total of a power forecast changes with the grid interval "
-        "although the forecast power does not."))
+    @pytest.mark.parametrize("units,expected", [
+        ("W", "Wh"), ("kW", "kWh"), ("mW", "mWh"), ("MW", "MWh"),
+        ("kw", "kWh"), ("KW", "kWh"),
+        # Milliwatts or megawatts: not guessed.
+        ("mw", None),
+        ("kWh", None), ("%", None), ("L/min", None), ("", None), (None, None),
+    ])
+    def test_only_a_power_unit_has_an_energy_unit(self, units, expected):
+        assert main_module._energy_unit_for_power(units) == expected
+
+    def test_a_total_in_another_unit_is_the_plain_sum(self, monkeypatch):
+        total, unit = _publish_constant(monkeypatch, 2.0, "%", 30)
+        assert unit == "%"
+        assert total == pytest.approx(2.0 * 48)
+
     def test_total_does_not_depend_on_the_interval(self, monkeypatch):
         half_hourly, _ = _publish_constant(monkeypatch, 2.0, "kW", 30)
         quarter_hourly, _ = _publish_constant(monkeypatch, 2.0, "kW", 15)
@@ -321,9 +333,6 @@ def _end_of_today(steady_production, at, quiet_from=None):
 
 
 class TestEndOfTodayAcrossTheIssueBin:
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "The end-of-today total leaves out the use between the issue time and "
-        "the start of the next grid bin."))
     @pytest.mark.parametrize("at", ["12:05:00", "12:15:00"])
     def test_an_exact_forecast_gives_the_days_total(self, steady_production, at):
         total, reading = _end_of_today(steady_production, at)
@@ -332,9 +341,6 @@ class TestEndOfTodayAcrossTheIssueBin:
             f"to 24 kWh; the sensor projects {total:.2f}"
         )
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "Forecast slots that are already over are added to a counter reading "
-        "that covers them when the counter has been quiet for under two bins."))
     def test_a_slot_already_over_is_not_added_to_the_reading(self, steady_production):
         # Last reading at 11:20; at 12:05 the forecast starts at 11:30.
         total, reading = _end_of_today(steady_production, "12:05:00", quiet_from="11:20:00")

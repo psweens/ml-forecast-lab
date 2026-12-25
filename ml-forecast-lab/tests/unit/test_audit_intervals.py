@@ -1,11 +1,10 @@
-"""Prediction bands and forecast scores that miss their stated meaning
-(v2.59.0).
+"""v2.60.0: prediction bands and forecast scores keep their stated meaning.
 
 DOCS.md defines the published band as the range that holds the outcome
 ``conformal_coverage`` of the time (80% by default), and the Forecast
 Accuracy figures as the difference between each forecast and what was
-measured in that interval. Each defect below breaks one of the two without
-raising an error:
+measured in that interval. Each defect below broke one of the two without
+raising an error (all live up to v2.59.0, fixed in v2.60.0):
 
 - after a retrain the band is sized only from the errors logged since it,
   which exist only at the short leads that have already elapsed, and applied
@@ -22,9 +21,8 @@ The tests publish through ``_publish_forecast_sensors`` with a stubbed Home
 Assistant, a real ``HistoryDB`` and a frozen clock, and read the band from
 the posted sensors. The logged forecasts come from a generator whose error
 spread at each lead is known, so the share of outcomes a published band holds
-is calculated, not sampled. Tests marked ``xfail`` state the correct
-behaviour; each has a control showing that the same check passes when its
-trigger is absent.
+is calculated, not sampled. Each defect's test has a control showing that
+the same check passes when its trigger is absent.
 """
 from __future__ import annotations
 
@@ -216,9 +214,6 @@ class TestBandAfterRetrain:
     logged forecasts moves on. The band should hold the same share of
     outcomes as before it."""
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "after a retrain the band is sized from the errors at the short leads "
-        "elapsed since, and is far too narrow over the rest of the horizon"))
     @pytest.mark.parametrize("hours", [4, 8])
     @BOTH_SHAPES
     def test_the_band_keeps_its_coverage_after_a_retrain(
@@ -294,9 +289,6 @@ class TestBandAfterRetrainInAQuietPeriod:
             (lower[peak], upper[peak]), y_pred[peak], np.full(peak.sum(), self.SPREAD),
         ).mean()
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "a band issued overnight after an evening retrain has no width at the "
-        "morning peak, because only quiet intervals have elapsed since"))
     def test_a_quiet_night_does_not_erase_the_band_at_the_peak(
         self, tmp_path, monkeypatch,
     ):
@@ -323,9 +315,6 @@ class TestAsymmetricBandByLead:
     def _by_four_hours(share: np.ndarray) -> np.ndarray:
         return share.reshape(6, -1).mean(axis=1)
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "the asymmetric band is as wide for the next interval as for the last "
-        "one, whatever the errors at each lead were"))
     def test_coverage_holds_from_the_next_step_to_the_last(self, logged, monkeypatch):
         share = self._by_four_hours(_published_share(
             logged(RANDOM_WALK), RANDOM_WALK,
@@ -355,9 +344,6 @@ class TestSymmetricBandUsesItsOwnStep:
     def _ends(logged_db, spread, monkeypatch) -> np.ndarray:
         return _published_share(logged_db, spread, _exp(), monkeypatch)[[0, -1]]
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "each step's width comes from the errors of the step after it, and "
-        "the last step's from every lead pooled"))
     @PHASES
     def test_first_and_last_step_keep_the_nominal_coverage(
         self, logged, phase, monkeypatch,
@@ -438,9 +424,6 @@ class TestIntervalInProgress:
             EXP, table, INTERVAL, 30, MODEL, "v1", source_is_cumulative=True,
         )["overall"]["coverage"]
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "the use still to come in the current interval is counted as forecast "
-        "error, which widens the band"))
     def test_a_perfect_forecast_gets_a_band_without_width(self, tick, monkeypatch):
         error = self._band_error(tick, self.EARLY, monkeypatch)
         assert error <= self.TOLERANCE, (
@@ -448,9 +431,6 @@ class TestIntervalInProgress:
             f"reaches {error:.2f} kWh from it"
         )
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "the use still to come in the current interval is counted as a miss "
-        "by the coverage figure"))
     def test_a_perfect_forecast_has_full_coverage(self, tick):
         coverage = self._coverage(tick, self.EARLY)
         assert coverage == 1.0, (
@@ -458,9 +438,6 @@ class TestIntervalInProgress:
             f"{coverage:.0%}"
         )
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "the use still to come in the current interval is counted as forecast "
-        "error by the accuracy sensor"))
     def test_a_perfect_forecast_has_no_error(self, tick, monkeypatch):
         mae = self._accuracy(tick, self.EARLY, monkeypatch)
         assert mae <= 0.01, (
