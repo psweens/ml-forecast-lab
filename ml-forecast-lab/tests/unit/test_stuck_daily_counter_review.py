@@ -75,14 +75,17 @@ def _stuck_warnings(caplog):
 # Counters that change only with use are never judged
 # ---------------------------------------------------------------------
 
-def _lazy_boost(days, end_date, skip_boost_days=(), tz=LONDON):
+def _lazy_boost(days, end_date, skip_boost_days=(), tz=LONDON, evening_use=False):
     """Hot-water / EV counter on a cheap night tariff: logs only on change,
     and its reset arrives with the day's first use. A boost at 00:30 runs on
-    most nights; on ``skip_boost_days`` the first use is the 07:00 shower."""
+    most nights; on ``skip_boost_days`` the first use is the 07:00 shower.
+    ``evening_use`` adds a use at 23:30 every day."""
     ds, vals = [], []
     for i in range(days):
         day = pd.Timestamp(end_date) - pd.Timedelta(days=days - 1 - i)
         uses = [(7, 0, 0.8), (12, 0, 0.5), (19, 0, 1.2)]
+        if evening_use:
+            uses.append((23, 30, 0.3))
         if i not in skip_boost_days:
             uses = [(0, 30, 1.0), (1, 0, 1.0), (1, 30, 0.5)] + uses
         total = 0.0
@@ -125,15 +128,24 @@ def _utc_reset_daytime(start, end):
 
 
 class TestActivityGate:
-    def test_lazy_counter_with_a_usual_night_boost_is_not_masked(self):
+    @pytest.mark.parametrize("evening_use, judged, share", [
+        # v2.63.0 final review: quiet from 19:00, no midnight is judged.
+        (False, (0, 0), 5 / 24),
+        # With a 23:30 use every midnight is judged, and 11 of 13 are on
+        # time: only the activity gate keeps the boost-less nights.
+        (True, (13, 11), 6 / 24),
+    ])
+    def test_lazy_counter_with_a_usual_night_boost_is_not_masked(
+            self, evening_use, judged, share):
         # Boost-less nights 4 and 9: the first cut judged 11 of 13 midnights
         # on time (the boost at 00:30) and masked both nights.
-        ds, vals = _lazy_boost(14, "2026-10-14", skip_boost_days=(4, 9))
+        ds, vals = _lazy_boost(14, "2026-10-14", skip_boost_days=(4, 9),
+                               evening_use=evening_use)
         r = find_stuck_daily_counter(ds, vals, LONDON, INTERVAL,
                                      pd.Timestamp("2026-10-15 06:00"),
                                      live_value=float(vals[-1]))
-        assert r.on_time == 11, "premise: punctual by the old rule"
-        assert r.active_hours_share == pytest.approx(5 / 24)
+        assert (r.judged, r.on_time) == judged
+        assert r.active_hours_share == pytest.approx(share)
         assert r.latency is None and r.spans == []
 
     def test_lazy_counter_tonight_without_boost_keeps_its_zero_use(self, tmp_path, caplog):
@@ -455,7 +467,10 @@ class TestSeedAndWarning:
         msgs = _stuck_warnings(caplog)
         assert len(msgs) == 1
         assert " 0 interval(s)" not in msgs[0]
-        assert "no current reading from Home Assistant" in msgs[0]
+        # v2.63.0 final review: worded neutrally, as for HA not asked.
+        assert msgs[0].endswith(
+            "probably stopped reporting: no interval since then is in the "
+            "data yet.")
         assert df.index[-1] == pd.Timestamp("2026-07-14 22:30")
 
     def test_latency_under_a_minute_reads_within_a_minute(self, tmp_path, caplog):

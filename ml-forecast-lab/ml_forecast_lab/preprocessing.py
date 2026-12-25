@@ -463,9 +463,14 @@ def cumulative_to_interval(
 # - Punctuality: a midnight is "on time" when the counter changed (reset or
 #   rose) within DAILY_RESET_ON_TIME_MINUTES of it (or one grid interval, if
 #   longer); at least DAILY_RESET_MIN_MIDNIGHTS midnights are judged and
-#   DAILY_RESET_ON_TIME_SHARE of them are on time. Late midnights that end at
-#   the same change are one outage and are counted once, so a long outage
-#   does not hide itself by making the counter look lazy.
+#   DAILY_RESET_ON_TIME_SHARE of them are on time. v2.63.0 final review: a
+#   midnight is judged only when the counter also changed within that limit
+#   before it, so an outage or idle stretch that began earlier is no
+#   evidence either way (a long outage does not hide itself by making the
+#   counter look lazy, and repeated overnight outages do not switch the
+#   check off), and a reset to about zero within the limit before it (a
+#   device clock running fast) is that midnight's reset, on time. Late
+#   midnights that end at the same change are counted once.
 # Fixed constants, not config knobs.
 DAILY_RESET_ON_TIME_MINUTES = 60
 DAILY_RESET_MIN_MIDNIGHTS = 3
@@ -580,16 +585,19 @@ def find_stuck_daily_counter(
 
     Activity: see ``DAILY_RESET_ACTIVE_HOURS_SHARE``. Punctuality: for each
     local midnight M after the first reading, with v0 the last reading
-    before M, a counter at zero (|v0| <= 1e-9) is skipped; otherwise its
-    change is the first reading at or after M that differs from v0.
-    Midnights with a change are judged, and on time when the change came
-    within the on-time limit; late midnights sharing one change (a single
-    multi-day outage) count as one. Given an active, punctual counter, with
-    ``latency`` the latest on-time delay, M is missed when there is no
-    change by M + latency + one interval. Its span runs from the first
-    reading of the run holding v0 (when the counter last changed, so the
-    stall's hours before midnight are in it) to the change, or is open when
-    there is none yet (and ``now`` is past that deadline).
+    before M and L the on-time limit, its change is the first reading at or
+    after M that differs from v0. M is judged only when the counter changed
+    within L before M (v2.63.0 final review), and is then on time when its
+    change came within L after M; late midnights sharing one change count
+    as one. A counter at zero (|v0| <= 1e-9) is skipped, unless it dropped
+    to zero within L before M: that is M's reset recorded early, judged on
+    time with a delay of 0. Given an active, punctual counter, with
+    ``latency`` the latest on-time delay, every M with a nonzero v0 (judged
+    or not) is missed when there is no change by M + latency + one
+    interval. Its span runs from the first reading of the run holding v0
+    (when the counter last changed, so the stall's hours before midnight
+    are in it) to the change, or is open when there is none yet (and
+    ``now`` is past that deadline).
     """
     report = StuckCounterReport()
     ts = pd.to_datetime(pd.Series(ds)).reset_index(drop=True)
@@ -620,22 +628,43 @@ def find_stuck_daily_counter(
     if shares:
         report.active_hours_share = float(np.median(shares))
 
-    rows = []  # (M, v0, start of the run holding v0, change time or None)
+    limit = max(pd.Timedelta(minutes=DAILY_RESET_ON_TIME_MINUTES), step)
+    # (M, v0, start of the run holding v0, change time or None, judged):
+    # every midnight with a nonzero v0 is checked for a miss; ``judged``
+    # says whether it also counts for punctuality.
+    rows = []
+    early = 0  # midnights whose reset came within the limit before them
     for m in midnights:
         k = int(np.searchsorted(t, m.to_datetime64(), side="left"))
         if k == 0:
             continue
         v0 = float(v[k - 1])
-        if abs(v0) <= _STUCK_ZERO_TOL:
-            continue
         c = int(np.searchsorted(change_at, k - 1, side="right"))
+        # v2.63.0 final review: judged only when the counter changed within
+        # the on-time limit before M. A counter already quiet then was in an
+        # outage or idle, which says nothing about how it reports its reset;
+        # counted, three overnight outages in a 14-day window switched the
+        # check off.
+        last_change = t[change_at[c - 1]] if c > 0 else None
+        active = last_change is not None and (
+            m - pd.Timestamp(last_change) <= limit)
+        if abs(v0) <= _STUCK_ZERO_TOL:
+            # v2.63.0 final review: a drop to about zero within the limit
+            # before M is that midnight's reset recorded early (a device
+            # clock running fast), judged and on time; skipping it skipped
+            # every midnight of such a counter. Holding 0 across M with no
+            # such drop is the idle case and is still skipped.
+            if active and float(v[change_at[c - 1] - 1]) > _STUCK_ZERO_TOL:
+                early += 1
+            continue
         change = pd.Timestamp(t[change_at[c]]) if c < len(change_at) else None
-        run_start = pd.Timestamp(t[change_at[c - 1]] if c > 0 else t[0])
-        rows.append((m, v0, run_start, change))
+        run_start = pd.Timestamp(last_change if c > 0 else t[0])
+        rows.append((m, v0, run_start, change, active))
 
-    limit = max(pd.Timedelta(minutes=DAILY_RESET_ON_TIME_MINUTES), step)
-    on_time = [ch - m for m, _, _, ch in rows if ch is not None and ch - m <= limit]
-    late = {ch for m, _, _, ch in rows if ch is not None and ch - m > limit}
+    on_time = [ch - m for m, _, _, ch, j in rows
+               if j and ch is not None and ch - m <= limit]
+    on_time += [pd.Timedelta(0)] * early
+    late = {ch for m, _, _, ch, j in rows if j and ch is not None and ch - m > limit}
     judged = len(on_time) + len(late)
     report.judged, report.on_time = judged, len(on_time)
     if (report.active_days < DAILY_RESET_MIN_MIDNIGHTS
@@ -647,7 +676,7 @@ def find_stuck_daily_counter(
     report.latency = max(on_time)
 
     spans = []
-    for m, v0, run_start, change in rows:
+    for m, v0, run_start, change, _ in rows:
         deadline = m + report.latency + step
         if change is not None:
             if change > deadline:
@@ -1026,6 +1055,8 @@ def apply_load_subtract(
     load: pd.Series,
     subtracts: Sequence[Tuple[Mapping[str, Any], pd.Series]],
     carry_deficit_days: Optional[Sequence] = None,
+    *,
+    quiet: bool = False,
 ) -> Tuple[pd.Series, dict]:
     """Subtract one or more sensor signals from a load series, robustly.
 
@@ -1087,6 +1118,12 @@ def apply_load_subtract(
         are returned as NaN (see the negative-clip item above). Meaningful
         for per-interval energy, so callers pass it for cumulative sources.
         None (default) clips each row at zero.
+    quiet : bool, default False
+        v2.63.0: log nothing. For a run whose result is not the series the
+        caller keeps (today's net use from the series before stuck-span
+        masking): its below-zero and unmeasured-day lines would describe
+        days the kept series treats otherwise. The result and the audit are
+        unchanged.
 
     Returns
     -------
@@ -1383,7 +1420,7 @@ def apply_load_subtract(
     n_rows = len(adjusted)
     clipped_pct = (100.0 * n_clipped / n_rows) if n_rows else 0.0
 
-    if n_clipped > 0:
+    if n_clipped > 0 and not quiet:
         # Noise band is usually < 1%. 5% is the warn threshold — any higher
         # almost certainly means a miscalibrated subtract rather than jitter.
         log = logger.warning if clipped_pct > 5.0 else logger.info
@@ -1405,7 +1442,7 @@ def apply_load_subtract(
     unmeasured_rows = int(
         adjusted.isna().sum() - kept_load.isna().sum()
     ) if unmeasured_days else 0
-    if unmeasured_days:
+    if unmeasured_days and not quiet:
         logger.warning(
             "load_subtract: %d day(s) treated as unmeasured because the "
             "subtracted sensors recorded clearly more than the parent "

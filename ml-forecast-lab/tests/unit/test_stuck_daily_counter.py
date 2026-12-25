@@ -159,7 +159,9 @@ class TestDetector:
                                      pd.Timestamp("2026-10-16 06:00"),
                                      live_value=float(vals[-1]))
         assert r.latency is None and r.spans == []
-        assert r.judged >= 10 and r.on_time == 0
+        # v2.63.0 final review: quiet from 21:00, so no midnight is judged
+        # for punctuality either (the first cut judged 14, none on time).
+        assert (r.judged, r.on_time) == (0, 0)
         assert r.active_hours_share < preprocessing.DAILY_RESET_ACTIVE_HOURS_SHARE
 
     def test_too_few_midnights_judges_nothing(self):
@@ -172,19 +174,42 @@ class TestDetector:
     def test_a_long_outage_does_not_make_the_counter_look_lazy(self):
         """v2.63.0 review: nor inactive. The three outage days hold no
         change and are left out of the activity share (counted in, its
-        median over the six complete days would be 0.5); the span starts at
-        the last change, 22:57 UTC."""
-        # Seven days of history, a three-day outage: 3 of 7 midnights late,
-        # but they end at one change, so 4 on time of 5 judged.
-        ds, vals = _punctual("2026-10-08", "2026-10-15 12:00",
+        median would be 0.5); the span starts at the last change, 22:57 UTC.
+
+        v2.63.0 final review: a midnight is judged only when the counter
+        changed within the hour before it, so of the outage's midnights only
+        the first (last change 3 min before it) is judged, late; the ones it
+        was already quiet before are not judged at all. Fourteen days of
+        history (the default): 10 on time of 11 judged."""
+        ds, vals = _punctual("2026-10-01", "2026-10-15 12:00",
                              drop=("2026-10-10 23:00", "2026-10-13 23:00"))
         r = find_stuck_daily_counter(ds, vals, LONDON, INTERVAL,
                                      pd.Timestamp("2026-10-15 12:00"))
         assert r.latency is not None
-        assert (r.judged, r.on_time) == (5, 4)
-        assert r.active_days == 3 and r.active_hours_share == 1.0
+        assert (r.judged, r.on_time) == (11, 10)
+        assert r.active_days == 10 and r.active_hours_share == 1.0
         assert r.spans == [(pd.Timestamp("2026-10-10 22:57"),
                             pd.Timestamp("2026-10-13 23:02"))]
+
+    def test_a_long_outage_in_a_seven_day_window(self):
+        """v2.63.0 final review: in seven days the outage's later midnights
+        are not judged, so 4 on time of 5. The first cut's (5, 4) for an
+        outage ending at a midnight leaned on the recovery midnight, which
+        the counter was quiet before and is no longer judged: that case
+        leaves 3 of 4, under 80 %, and the check off (a limit of very short
+        windows)."""
+        ds, vals = _punctual("2026-10-08", "2026-10-15 12:00",
+                             drop=("2026-10-10 23:00", "2026-10-13 12:00"))
+        r = find_stuck_daily_counter(ds, vals, LONDON, INTERVAL,
+                                     pd.Timestamp("2026-10-15 12:00"))
+        assert (r.judged, r.on_time) == (5, 4)
+        assert r.spans == [(pd.Timestamp("2026-10-10 22:57"),
+                            pd.Timestamp("2026-10-13 12:02"))]
+        ds, vals = _punctual("2026-10-08", "2026-10-15 12:00",
+                             drop=("2026-10-10 23:00", "2026-10-13 23:00"))
+        r = find_stuck_daily_counter(ds, vals, LONDON, INTERVAL,
+                                     pd.Timestamp("2026-10-15 12:00"))
+        assert (r.judged, r.on_time) == (4, 3) and r.spans == []
 
     @pytest.mark.parametrize("dates", [("2026-03-20", "2026-04-05"),
                                        ("2026-10-18", "2026-11-03")])

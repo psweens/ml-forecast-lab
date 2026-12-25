@@ -3155,8 +3155,10 @@ class MLForecastLabApp:
         starts when the counter last changed, which can be hours before the
         midnight it missed, so both are named. A latency under a minute
         reads "within a minute", not "within 0 min"; an open span with no
-        interval masked (HA has no current reading, so nothing was carried
-        past the last one) says so instead of "0 interval(s)".
+        interval masked says so instead of "0 interval(s)". v2.63.0 final
+        review: in neutral words, since that happens both when HA has no
+        current reading and when it was not asked (the recorder's last row
+        is under two intervals old, so nothing was carried past it).
         """
         tz = self._local_tz()
 
@@ -3178,8 +3180,7 @@ class MLForecastLabApp:
                     f"the {n} interval(s) since then are treated as "
                     f"unmeasured, not as zero use."
                     if n else
-                    "with no current reading from Home Assistant, no "
-                    "intervals since then are used."
+                    "no interval since then is in the data yet."
                 )
                 logger.warning(
                     f"  ⚠ {exp_cfg.target_entity}: the daily total has not "
@@ -4229,6 +4230,10 @@ class MLForecastLabApp:
                     # still open, both give the same figure (nothing since
                     # the stall), so the seed is unchanged then. Labels and
                     # the net-actuals table keep the masked series.
+                    # v2.63.0 final review: quiet, because its below-zero and
+                    # unmeasured-day lines describe the unmasked series: on
+                    # every fetch it named a stall's day "unmeasured" that
+                    # the labels and the net-actuals table keep measured.
                     today_net = None
                     if unmasked_series is not None and exp_cfg.source_is_cumulative:
                         try:
@@ -4237,6 +4242,7 @@ class MLForecastLabApp:
                                 carry_deficit_days=self._local_dates(
                                     unmasked_series.index
                                 ),
+                                quiet=True,
                             )
                         except Exception as e:
                             logger.debug(
