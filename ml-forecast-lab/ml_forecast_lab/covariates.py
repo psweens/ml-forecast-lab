@@ -387,17 +387,22 @@ class CovariateResolver:
     ) -> bool:
         """Should a fetch of ``table`` ask HA for the whole window?
 
-        True when the in-window ``cached`` rows do not reach back to
-        ``start_naive`` (one ``freq`` of slack) and this process has not
-        already asked HA for a window reaching that far. See the backfill
-        note in ``_fetch_raw_history``.
+        True when the ``cached`` rows do not reach back to ``start_naive``
+        (one ``freq`` of slack) and this process has not already asked HA
+        for a window reaching that far. See the backfill note in
+        ``_fetch_raw_history``.
 
         v2.63.0: public so the target fetch in
         ``main._fetch_and_preprocess`` shares this per-table bookkeeping.
         The bare entity table is written by the target and by
         ``load_subtract``, and a role that reads it after another role
         cached a shorter window must backfill once, not inherit the
-        shorter window.
+        shorter window. A covariate passes its in-window rows, as before.
+        The target and ``load_subtract`` pass rows that include what the
+        table holds before ``start_naive`` (the target its whole table,
+        ``load_subtract`` its newest earlier row placed at the start), so
+        a sensor that was quiet at the window start, whose cache reaches
+        far past it, is not fetched whole after every restart.
         """
         if table is None:
             return False
@@ -559,7 +564,10 @@ class CovariateResolver:
         because HA returned nothing and the live state says the entity is
         gone (``_empty_answer_shortfall``) — and ``reason``; and ``label``
         replaces "Covariate" in the log lines. With the defaults the
-        covariate path is unchanged.
+        covariate path is unchanged. With ``outcome``, the newest cached row
+        before ``start`` goes in at ``start`` when the in-window rows start
+        later, as HA's start-time state does in a full-window answer, so a
+        delta fetch gives the series a full-window fetch gives.
         """
         include_attrs = attribute_key is not None
 
@@ -587,9 +595,27 @@ class CovariateResolver:
             )  # columns [ds, y]
             if not c.empty:
                 c = c.rename(columns={"y": "value"})
+                before = c[c["ds"] < start_naive]
                 c = c[c["ds"] >= start_naive]
                 if len(c) > 0:
                     cached = c[["ds", "value"]]
+                # v2.63.0, outcome path only: HA's full-window answer opens
+                # with the state at `start`, stamped at `start`; a delta
+                # answer does not. The newest cached row before `start` is
+                # that state, so it goes in at `start` (not persisted): a
+                # sensor quiet since before the window keeps its value from
+                # the start instead of a leading gap, and its cache counts
+                # as reaching `start` in the backfill check below. With no
+                # in-window rows the full-window fetch asks HA, as before.
+                if (
+                    outcome is not None and len(cached) > 0 and len(before) > 0
+                    and cached["ds"].min() > start_naive
+                ):
+                    state = pd.DataFrame({
+                        "ds": [start_naive],
+                        "value": [before.loc[before["ds"].idxmax(), "value"]],
+                    })
+                    cached = pd.concat([state, cached], ignore_index=True)
         except Exception as e:  # pragma: no cover - defensive
             logger.debug(f"{label} cache read failed for {entity_id}: {e}")
             cached = pd.DataFrame(columns=["ds", "value"])

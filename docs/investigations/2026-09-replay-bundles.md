@@ -61,8 +61,8 @@ by `TestComputePublishSplit`.
 
 | Boundary | Methods | Notes |
 | --- | --- | --- |
-| HA | `get_history`, `get_state`, `get_config`, `api_call` | `get_config` is trimmed to latitude/longitude. `api_call` is allow-listed to `POST weather.get_forecasts?return_response` only, because it is also HA's write path. |
-| History DB | `get_history`, `get_conformal_quantiles` | `safe_table_name` is pure, so it passes through. `store_history` and `cleanup` are suppressed. The conformal key is every bound argument with defaults applied; since v2.52.4 `source_is_cumulative` joins it only when true, so bundles recorded earlier keep their keys. A cumulative experiment's bundle from v2.52.3 or earlier recorded raw-counter quantiles, which the current tree no longer requests: its forecast stage stops at `UnrecordedCall` (exit 2). Since v2.60.0 the band is sized from all retrains of the model, so the query no longer names a `model_version`: a bundle from v2.59.0 or earlier, which recorded the query for one retrain, stops at `UnrecordedCall` at the band (exit 2), or replays with a different band (exit 1) where it also recorded the all-versions fallback. Its frame, windows and point forecast still compare. |
+| HA | `get_history`, `get_state`, `get_config`, `api_call` | `get_config` is trimmed to latitude/longitude. `api_call` is allow-listed to `POST weather.get_forecasts?return_response` only, because it is also HA's write path. Since v2.63.0 a target whose cache starts inside its window (a young cache, a shorter window cached by another experiment on the sensor, a raised `days_history`) asks HA for the whole window once per process. A bundle from v2.62.0 or earlier recorded only the delta request there, so replay logs the full-window request as a miss and exits 2. The backfill's fallback then serves the recorded delta, so the grid and frame still compare. The same holds for a target that reports only on change and was quiet for more than a day across its window start, because the bundle lacks its newest row below the floor (see History trimming). Checked by replaying v2.60.0 and v2.62.0 captures on the v2.63.0 tree. |
+| History DB | `get_history`, `get_conformal_quantiles` | `safe_table_name` is pure, so it passes through. `store_history` and `cleanup` are suppressed. The conformal key is every bound argument with defaults applied; since v2.52.4 `source_is_cumulative` joins it only when true, so bundles recorded earlier keep their keys. A cumulative experiment's bundle from v2.52.3 or earlier recorded raw-counter quantiles, which the current tree no longer requests: its forecast stage stops at `UnrecordedCall` (exit 2). Since v2.60.0 the band is sized from all retrains of the model, so the query no longer names a `model_version`: a bundle from v2.59.0 or earlier, which recorded the query for one retrain, stops at `UnrecordedCall` at the band (exit 2), or replays with a different band (exit 1) where it also recorded the all-versions fallback. Its frame, windows and point forecast still compare. Since v2.63.0 each `load_subtract` sensor is cached in its entity table. A bundle from v2.62.0 or earlier of a `load_subtract` experiment never read that table, so replay logs the read as a miss and exits 2. The sensor then takes the full-window request the bundle recorded, so the grid and frame still compare. |
 | Model | `model.save` of a deep copy of the live model | The live object is never touched from the capture thread, because XGBoost's `save_model` sets and clears Booster attributes. |
 
 **Lossless recording.** The recorder hands the capture pipeline the
@@ -106,9 +106,16 @@ not the live config, which may have been edited since
 
 **History trimming.** Cache tables are keyed by entity, so they can hold
 another experiment's longer history. Rows older than one day before the
-stage's window start are dropped before recording. Every consumer filters to
-`ds >= start` before any decision, including the covariate backfill check,
-so replay is unaffected (`TestHistoryTrim`).
+stage's window start are dropped before recording, except the newest of them
+(since v2.63.0). Two decisions read the table below the window start: the
+target's backfill check asks whether the table holds a row at or before it,
+and a `load_subtract` sensor's series opens with its newest row before it,
+as HA's start-time state. For a sensor quiet for more than a day across the
+window start, that row lies below the floor, and without it a capture
+backfilled where production did not. Every other consumer, the covariate
+backfill check included, filters to `ds >= start` before any decision, so
+replay is unaffected (`TestHistoryTrim`,
+`test_history_cache_window_start.py::TestReplayCaptureMatchesProduction`).
 
 ## Comparison policy
 

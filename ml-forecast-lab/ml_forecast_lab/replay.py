@@ -354,6 +354,7 @@ class RecordingHistoryDB:
         # Rows older than this are dropped before recording: the tables are
         # keyed by entity, so they can hold another experiment's longer
         # history, and every consumer filters to ds >= start anyway.
+        # v2.63.0: except the newest of them (see get_history).
         self._floor = None
         if floor is not None:
             ts = pd.Timestamp(floor)
@@ -381,7 +382,16 @@ class RecordingHistoryDB:
             self._log.add("db", key, error=e)
             raise
         if self._floor is not None and not df.empty:
-            df = df[pd.to_datetime(df["ds"]) >= self._floor].reset_index(drop=True)
+            ds = pd.to_datetime(df["ds"])
+            keep = ds >= self._floor
+            # v2.63.0: and the newest row below the floor. The target's
+            # backfill check asks whether the table holds a row at or before
+            # the window start, and a load_subtract sensor's series opens
+            # with its newest row before it; for a sensor quiet for more than
+            # the floor's day of slack, that row is below the floor.
+            if not keep.all():
+                keep[ds[~keep].idxmax()] = True
+            df = df[keep].reset_index(drop=True)
         payload = _history_frame_to_rows(df)
         self._log.add("db", key, payload)
         return _rows_to_history_frame(payload)

@@ -3892,6 +3892,9 @@ class MLForecastLabApp:
         # (off → entire Forecast Accuracy view silently broken) and the
         # cost is negligible (~72 KB / experiment for a 30-day window,
         # bounded by the cleanup call below).
+        # v2.63.0: the whole table, rows before the window included, for the
+        # backfill check below.
+        table_rows = df
         if self.history_db and table_name:
             # Offloaded: the DB lock may be held by a long analytics
             # read in a worker thread; waiting for it inline would
@@ -3902,6 +3905,7 @@ class MLForecastLabApp:
             if not cached_df.empty:
                 # Rename 'y' back to 'value' for consistency
                 cached_df = cached_df.rename(columns={"y": "value"})
+                table_rows = cached_df
                 # Ensure tz-naive for comparison (SQLite stores naive, start is tz-aware)
                 start_naive = start.replace(tzinfo=None)
                 cached_df = cached_df[cached_df["ds"] >= start_naive]
@@ -3918,20 +3922,30 @@ class MLForecastLabApp:
         # load_subtract sensors write it too, and a delta fetch only extends
         # it forwards, so a target read after either cached a shorter window
         # kept that window and only grew it by a day each day.
+        # v2.63.0: coverage is judged on the whole table, rows before the
+        # window start included. On the in-window rows alone, a target quiet
+        # at its window start (a solar counter at night) was fetched whole
+        # after every restart, and that frame gained HA's start-state row.
         resolver = getattr(self, "covariate_resolver", None)
         window_start = pd.Timestamp(start.replace(tzinfo=None))
         backfill = (
             len(df) > 0 and resolver is not None and table_name is not None
-            and resolver.window_needs_backfill(table_name, df, window_start, freq)
+            and resolver.window_needs_backfill(
+                table_name, table_rows, window_start, freq,
+            )
         )
         full_window = len(df) == 0 or backfill
-        if not full_window:
+
+        def _delta_start():
             # Only fetch records newer than our latest cached record
             last_cached = df["ds"].max()
             # Ensure tz-aware for HA API
             if hasattr(last_cached, 'tzinfo') and last_cached.tzinfo is None:
                 last_cached = last_cached.tz_localize("UTC")
-            fetch_start = last_cached
+            return last_cached
+
+        if not full_window:
+            fetch_start = _delta_start()
         else:
             fetch_start = start
             if backfill:
@@ -3941,9 +3955,28 @@ class MLForecastLabApp:
                     f"backfill, then resuming delta fetches."
                 )
 
-        raw_records = await self.ha_interface.get_history(
-            exp_cfg.target_entity, fetch_start, now
-        )
+        try:
+            raw_records = await self.ha_interface.get_history(
+                exp_cfg.target_entity, fetch_start, now
+            )
+        except Exception as e:
+            if not backfill:
+                raise
+            # v2.63.0: HA can fail a long request it would answer short.
+            # Serve the cache plus the delta, as the covariate path serves
+            # its cache; the horizon stays unrecorded, so the next fetch
+            # tries the backfill again (rows HA's recorder purges meanwhile
+            # would be lost for good if it waited for a restart).
+            logger.warning(
+                f"  Backfill of {exp_cfg.target_entity} failed ({e}); using "
+                f"the {len(df)} cached records and fetching only newer ones. "
+                f"The full window is tried again on the next fetch."
+            )
+            full_window = False
+            fetch_start = _delta_start()
+            raw_records = await self.ha_interface.get_history(
+                exp_cfg.target_entity, fetch_start, now
+            )
         # Recorded only once HA has answered, as on the covariate path.
         if full_window and resolver is not None and table_name is not None:
             resolver.note_window_fetched(table_name, window_start)
