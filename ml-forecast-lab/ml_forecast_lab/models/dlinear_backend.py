@@ -318,8 +318,8 @@ class DLinearModel(ForecastModel):
             self._model.parameters(), self.optimiser, self.learning_rate,
         )
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimiser, T_max=self.epochs, eta_min=1e-6)
-        _loss_map = {'mse': nn.MSELoss, 'mae': nn.L1Loss, 'l1': nn.L1Loss, 'huber': nn.SmoothL1Loss}
-        criterion = _loss_map.get(self.loss_fn, nn.SmoothL1Loss)(reduction='none')
+        point_loss = self._point_loss(y_tr, default='huber')
+        criterion = point_loss
 
         # Pinball criterion for multi-quantile mode. y_pred is
         # (batch, H, Q), y_true is (batch, H) broadcast to (batch, H, 1).
@@ -332,11 +332,11 @@ class DLinearModel(ForecastModel):
 
         def _pinball(yp: "torch.Tensor", yt: "torch.Tensor") -> "torch.Tensor":
             if yp.dim() == 2:
-                # Single-quantile fallback path: behave like criterion(yp, yt).
-                return criterion(yp, yt)
+                # Single-quantile fallback path: behave like the point loss.
+                return point_loss(yp, yt)
             qs = quantile_tensor.to(yp.device).view(1, 1, -1)
             yt_b = yt.unsqueeze(-1) if yt.dim() == 2 else yt
-            err = yt_b - yp
+            err = (yt_b - yp) / point_loss.scale
             loss = torch.maximum(qs * err, (qs - 1.0) * err)
             return loss.mean(dim=-1)  # collapse quantile axis → (batch, H)
 

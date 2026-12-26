@@ -212,10 +212,11 @@ class NBeatsModel(ForecastModel):
         self._channel_mean: Optional[np.ndarray] = None
         self._channel_std: Optional[np.ndarray] = None
         self._sigmoid_scale: float = 1.0
-        # Target z-score stats (only populated when output_activation == 'zscore').
-        # Identity defaults so non-zscore paths are a safe no-op.
+        # What _standardise_target took out of the training target;
+        # identity until then.
         self._y_mean: Any = 0.0
         self._y_std: Any = 1.0
+        self._y_from_window: bool = False
         self._training_history: Dict[str, list] = {"train_loss": [], "val_loss": []}
         # PF4: when set, the backcast/forecast stack only sees the past
         # slice. None = legacy whole-window path (backwards compatible).
@@ -266,6 +267,15 @@ class NBeatsModel(ForecastModel):
         # window. None means the legacy single-window path.
         self._past_window_size = kwargs.get("past_window_size")
 
+        # v2.66.0: fitted on the standardised target. There is no
+        # per-window normalisation to bring the output back to the sensor's
+        # unit, so in W a head that starts near zero had hundreds of units
+        # to climb and published a flat line. Taken before the inputs are
+        # standardised: the level of a window is read off its past block.
+        y_train = self._standardise_target(
+            y_train, X_seq if sequence_data is not None else None,
+        )
+
         # Per-channel z-score standardisation (fitted on training data)
         self._channel_mean = X_seq.mean(axis=(0, 1))  # shape (n_channels,)
         self._channel_std = X_seq.std(axis=(0, 1))     # shape (n_channels,)
@@ -276,25 +286,6 @@ class NBeatsModel(ForecastModel):
         # a 10% buffer so the network can reach observed extrema.
         if self.output_activation == 'sigmoid':
             self._sigmoid_scale = _resolve_sigmoid_scale(y_train)
-
-        # Target z-score normalisation (output_activation == 'zscore'):
-        # the head is linear, gradients stay O(1) regardless of target
-        # magnitude, and predictions are denormalised back to physical
-        # units at inference time. Per-horizon stats for multi-horizon so
-        # each horizon column retains its own scale.
-        if self.output_activation == 'zscore':
-            if self._n_horizons > 1:
-                y_mean = y_train.mean(axis=0)
-                y_std = y_train.std(axis=0)
-                y_std = np.where(y_std < 1e-8, 1.0, y_std)
-                self._y_mean = y_mean.astype(np.float32)
-                self._y_std = y_std.astype(np.float32)
-            else:
-                self._y_mean = float(y_train.mean())
-                self._y_std = float(y_train.std())
-                if self._y_std < 1e-8:
-                    self._y_std = 1.0
-            y_train = (y_train - self._y_mean) / self._y_std
 
         # Extract sample weights
         sample_weight = kwargs.get("sample_weight")
@@ -332,8 +323,7 @@ class NBeatsModel(ForecastModel):
             self._model.parameters(), self.optimiser, self.learning_rate,
         )
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimiser, T_max=self.epochs, eta_min=1e-6)
-        _loss_map = {'mse': nn.MSELoss, 'mae': nn.L1Loss, 'l1': nn.L1Loss, 'huber': nn.SmoothL1Loss}
-        criterion = _loss_map.get(self.loss_fn, nn.MSELoss)(reduction='none')
+        criterion = self._point_loss(y_tr)
 
         # Training loop -- cosine annealing + best-model checkpoint + early stopping
         best_val_loss = float("inf")
@@ -458,12 +448,7 @@ class NBeatsModel(ForecastModel):
         with torch.no_grad():
             predictions = self._model(X_t).numpy()
 
-        # Denormalise z-space predictions back to physical units. Floor at
-        # zero because the linear head in z-space is unconstrained and
-        # callers expect physically-valid (non-negative) forecasts.
-        if self.output_activation == 'zscore':
-            predictions = predictions * self._y_std + self._y_mean
-            predictions = np.clip(predictions, 0.0, None)
+        predictions = self._in_target_units(predictions, X)
 
         return predictions.astype(np.float32)
 
@@ -472,7 +457,7 @@ class NBeatsModel(ForecastModel):
         self._validate_fitted()
         self._validate_X(X)
 
-        X_seq = self._reshape_to_sequences(X)
+        windows = X_seq = self._reshape_to_sequences(X)
 
         if self._channel_mean is not None and self._channel_std is not None:
             X_seq = (X_seq - self._channel_mean) / self._channel_std
@@ -483,11 +468,9 @@ class NBeatsModel(ForecastModel):
         with torch.no_grad():
             predictions = self._model(X_t).numpy()
 
-        # Denormalise z-space predictions *before* slicing to horizon-0 so the
+        # Denormalise predictions *before* slicing to horizon-0 so the
         # per-horizon stats align with each column of the prediction array.
-        if self.output_activation == 'zscore':
-            predictions = predictions * self._y_std + self._y_mean
-            predictions = np.clip(predictions, 0.0, None)
+        predictions = self._in_target_units(predictions, windows)
 
         # Multi-horizon: return only first horizon for backward compat
         if predictions.ndim == 2:
@@ -533,6 +516,7 @@ class NBeatsModel(ForecastModel):
             "sigmoid_scale": self._sigmoid_scale,
             "y_mean": self._y_mean,
             "y_std": self._y_std,
+            "y_from_window": self._y_from_window,
             "past_window_size": self._past_window_size,
         }, path)
         logger.info(f"Saved N-BEATS model to {path}")
@@ -547,6 +531,7 @@ class NBeatsModel(ForecastModel):
         self._sigmoid_scale = float(data.get("sigmoid_scale", 1.0))
         self._y_mean = data.get("y_mean", 0.0)
         self._y_std = data.get("y_std", 1.0)
+        self._y_from_window = bool(data.get("y_from_window", False))
         # past_window_size absent on pre-v2.37 checkpoints (None = legacy).
         self._past_window_size = data.get("past_window_size")
 

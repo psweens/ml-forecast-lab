@@ -57,6 +57,31 @@ def test_save_model_params_strips_defaults(client):
     assert "n_estimators" not in resp.json()["overrides"]
 
 
+def test_choosing_what_the_page_used_to_show_is_saved(client):
+    """Up to v2.65.0 the page showed an LSTM with 64 units and the mse loss.
+    Neither was in use, and choosing either saved nothing."""
+    resp = client.post(
+        "/api/models/params",
+        json={"model_name": "lstm", "params": {"hidden_size": 64, "loss_fn": "mse"}},
+    )
+    assert resp.json()["overrides"] == {"hidden_size": 64, "loss_fn": "mse"}
+
+    # "experiment" means no loss of its own, so it never reaches a model.
+    resp = client.post(
+        "/api/models/params",
+        json={"model_name": "lstm", "params": {"hidden_size": 32, "loss_fn": "experiment"}},
+    )
+    assert resp.json()["overrides"] == {}
+
+
+def test_save_button_is_not_blocked_by_the_browser(client):
+    """A browser counts allowed steps from a field's minimum, so it rejected
+    every neural learning rate and Save did nothing."""
+    html = client.get("/models").text
+    assert html.count('<form id="form-') == html.count(" novalidate ") > 0
+    assert "As set in the experiment" in html
+
+
 def test_reset_model_params(client):
     """POST /api/models/params/reset wipes overrides for a model."""
     # Set then reset

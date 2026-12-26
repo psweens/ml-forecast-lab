@@ -161,7 +161,7 @@ class SegRNNModel(ForecastModel):
         seg_len: int = 12,
         d_model: int = 64,
         dropout: float = 0.1,
-        learning_rate: float = 3e-4,
+        learning_rate: float = 3e-3,
         epochs: int = 100,
         batch_size: int = 64,
         sequence_length: Optional[int] = None,
@@ -335,8 +335,7 @@ class SegRNNModel(ForecastModel):
             self._model.parameters(), self.optimiser, self.learning_rate,
         )
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimiser, T_max=self.epochs, eta_min=1e-6)
-        _loss_map = {'mse': nn.MSELoss, 'mae': nn.L1Loss, 'l1': nn.L1Loss, 'huber': nn.SmoothL1Loss}
-        criterion = _loss_map.get(self.loss_fn, nn.MSELoss)(reduction='none')
+        criterion = self._point_loss(y_tr)
 
         best_val_loss = float("inf")
         # best_val_loss tracks raw val_loss (for the checkpoint);

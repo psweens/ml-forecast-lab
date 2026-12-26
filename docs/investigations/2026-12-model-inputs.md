@@ -416,9 +416,10 @@ each tree backend and compares forecasts.
   ([the measurement](2026-12-accuracy-and-comparison.md#which-completion)).
 - **CNN and LSTM forecast 17% to 20% low on a load in W and not in kW**
   (bias −17%, −19% against −1%, −1% above; this release moves neither). It
-  is not one of the audit's findings. The neural losses and the
-  early-stopping margin are in target units, which is the likely cause and
-  has not been verified.
+  is not one of the audit's findings. The cause is the threshold of the
+  neural Huber loss, which was 1 in the sensor's unit; the early-stopping
+  margin is relative and plays no part. Fixed in v2.66.0 for every neural
+  backend ([the note](2026-12-neural-loss-units.md)).
 
 ## Limits that remain
 

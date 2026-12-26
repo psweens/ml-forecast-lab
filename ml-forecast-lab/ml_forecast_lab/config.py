@@ -570,9 +570,9 @@ class ExperimentCfg:
     depend on RevIN in the authors' reference code — leaving it on is the
     faithful replication.
 
-    N-BEATS and N-HiTS ignore this flag: their doubly-residual backcast-
-    subtraction stacking already handles instance-level normalisation, and
-    stacking RevIN on top would double-normalise. Tree-based models ignore
+    N-BEATS and N-HiTS ignore this flag. With a linear head they forecast the
+    departure from the mean of the window's past block, in standard
+    deviations of the training target (v2.66.0). Tree-based models ignore
     this field entirely.
 
     When True, the ``output_activation='zscore'`` path becomes a no-op (RevIN
@@ -654,7 +654,10 @@ class ExperimentCfg:
     """Training loss: 'mse', 'mae', 'huber', or 'tweedie' (tree backends).
     Default ``huber`` (smooth-L1) is appropriate for the typical HA target —
     quadratic near zero so gradients flow on small errors, linear in the
-    tails so sensor spikes don't dominate. MSE is preserved for backwards
+    tails so sensor spikes don't dominate. Residuals are in standard
+    deviations of the training target, so the sensor's unit does not matter
+    (trees since v2.64.0, neural since v2.66.0; the thresholds are 1 and 3
+    standard deviations). MSE is preserved for backwards
     compatibility but is rarely the right choice for spiky, near-zero
     series (power, occupancy, rainfall). ``tweedie`` is honoured only by
     LightGBM / XGBoost / CatBoost — neural backends fall back to Huber."""
@@ -894,9 +897,9 @@ class ExperimentCfg:
         # forward pass and dropped the future block. v2.37.7 fixes all
         # three with an auxiliary future-feature head that adds a
         # per-horizon adjustment from the future block to the base
-        # past-only forecast. Every neural backend in the registry now
-        # consumes user future covariates, so the warning is no longer
-        # needed and has been removed.
+        # past-only forecast, and removed the warning. CNN, LSTM, GRU,
+        # PatchTST, Crossformer, TFT and FITS still forecast from the past
+        # block alone and ignore user future covariates.
 
         # Normalise the comparison-exclusion dates. YAML auto-parses bare
         # ISO dates into datetime.date, so coerce everything back to

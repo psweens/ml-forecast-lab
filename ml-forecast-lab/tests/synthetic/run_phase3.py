@@ -245,6 +245,9 @@ def section_3_3_lstm_attention() -> List[str]:
                       batch_size=64, use_revin=True, output_activation="linear")
     X_flat = np.zeros((X.shape[0], 1), dtype=np.float32)
     model.fit(X_flat, y, sequence_data=X)
+    if model._model.readout != "pooled":
+        lines.append("- not applicable since v2.66.0: no attention readout\n\n")
+        return lines
     # Inspect attention weights on a held-out sample.
     rng = np.random.default_rng(0)
     i = int(rng.integers(0, X.shape[0]))

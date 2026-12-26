@@ -136,6 +136,52 @@ try:
         def forward(self, x: "torch.Tensor") -> "torch.Tensor":
             return _torch.sigmoid(x) * self.scale
 
+    class _ScaledPointLoss(_nn.Module):
+        """Elementwise MSE, MAE or Huber of residuals divided by ``scale``.
+
+        v2.66.0: the networks return their forecast in the sensor's unit,
+        so ``SmoothL1Loss`` switched to absolute error at 1 W, 1 kW or
+        1 kWh. In W nearly every residual is past that and the network was
+        fitted to the median; in kWh none is and it was fitted to the mean.
+        With the residual in standard deviations of the training target the
+        same sensor gives the same model in any unit, and the gradient that
+        reaches the fixed clipping norm does not depend on the unit either.
+        """
+
+        def __init__(self, loss_fn: str, scale: float,
+                     default: str = 'mse') -> None:
+            super().__init__()
+            known = ('mse', 'mae', 'l1', 'huber')
+            self.kind = loss_fn if loss_fn in known else default
+            self.scale = float(scale)
+
+        def forward(self, y_pred: "torch.Tensor",
+                    y_true: "torch.Tensor") -> "torch.Tensor":
+            r = (y_pred - y_true) / self.scale
+            if self.kind == 'mse':
+                return r.square()
+            if self.kind == 'huber':
+                return _nn.functional.smooth_l1_loss(
+                    r, _torch.zeros_like(r), reduction='none',
+                    beta=NEURAL_HUBER_THRESHOLD_SD,
+                )
+            return r.abs()
+
+    def last_past_step(encoded: "torch.Tensor",
+                       n_past: Optional[int]) -> "torch.Tensor":
+        """What a sequence encoder has made of the window by its last past
+        step: ``encoded`` is (batch, steps, width), the result (batch, width).
+
+        v2.66.0: the CNN, LSTM, GRU, PatchTST and Crossformer heads were
+        given an average over the past block instead. At half-hourly
+        intervals that block is one whole day, over which the calendar
+        channels average to the same value whatever time the window ends,
+        so the head could hardly tell which hour its first step was and
+        forecast a nearly flat line.
+        """
+        n = encoded.size(1)
+        return encoded[:, (n if n_past is None else min(n_past, n)) - 1, :]
+
     class _RevIN(_nn.Module):
         """
         Reversible Instance Normalization (Kim et al. 2022,
@@ -353,6 +399,8 @@ except ImportError:
     _ExpActivation = None  # type: ignore[assignment]
     _ScaledSigmoid = None  # type: ignore[assignment]
     _RevIN = None  # type: ignore[assignment]
+    _ScaledPointLoss = None  # type: ignore[assignment]
+    last_past_step = None  # type: ignore[assignment]
     _past_only_score_mask = None  # type: ignore[assignment]
 
 
@@ -559,6 +607,37 @@ def resolve_tree_loss_for_target(loss_fn: str, y, model_name: str = "tree") -> s
     except Exception:  # never let a guard break training
         pass
     return loss_fn
+
+
+# v2.66.0: where the neural Huber loss turns from squared to absolute error,
+# in standard deviations of the training target. Past the threshold the loss
+# is minimised by the median, which on a skewed target (a household load, hot
+# water) lies below the mean, so a low threshold forecasts low. Three standard
+# deviations is where one kWh, the old fixed threshold, sits for a household
+# load metered in kWh per half hour. The tree backends use one; on an
+# intermittent target that is too low for a neural backend (measured in
+# docs/investigations/2026-12-neural-loss-units.md).
+NEURAL_HUBER_THRESHOLD_SD = 3.0
+
+
+def target_loss_scale(y) -> float:
+    """The unit a neural backend's training loss is measured in (v2.66.0):
+    the standard deviation of the training target.
+
+    1.0 for a target with no spread or no finite value, which leaves the
+    residuals as they are.
+    """
+    try:
+        arr = np.asarray(y, dtype=float).ravel()
+        arr = arr[np.isfinite(arr)]
+    except Exception:
+        return 1.0
+    if arr.size == 0:
+        return 1.0
+    scale = float(arr.std())
+    if not np.isfinite(scale) or scale <= 1e-12 * max(1.0, abs(float(arr.mean()))):
+        return 1.0
+    return scale
 
 
 def tree_target_standardisation(y, loss: str) -> Tuple[float, float]:
@@ -1060,6 +1139,64 @@ class ForecastModel(ABC):
         floor = instance_norm_scale_floor(X_windows, past_window_size)
         for layer in layers:
             layer.set_scale_floor(floor)
+
+    def _point_loss(self, y_train, default: str = 'mse') -> "nn.Module":
+        """The per-element loss of a neural backend, in standard deviations
+        of ``y_train``: the values the network's output is compared with
+        during training. ``default`` is used for a ``loss_fn`` that is none
+        of mse, mae and huber.
+        """
+        return _ScaledPointLoss(
+            self.loss_fn, target_loss_scale(y_train), default=default,
+        )
+
+    def _standardise_target(self, y_train: np.ndarray, windows=None) -> np.ndarray:
+        """Centre and scale the target of a backend without per-window
+        normalisation (N-BEATS, N-HiTS), keeping what
+        ``_in_target_units`` needs to undo it.
+
+        ``windows`` are the input windows in the sensor's unit, target on
+        channel 0. With a linear head the target is taken as its departure
+        from the mean of the window's own past block, so a forecast follows
+        a level that has moved since training; centred on the training mean
+        instead, a household whose use had halved was forecast 45% high.
+        Without windows the centre is the training mean.
+
+        ``zscore`` takes the mean and spread of each horizon. An activation
+        that bounds the output (softplus, relu, exp, sigmoid) gets a scale
+        and no centre: its range is that of the target only while zero
+        stays zero.
+        """
+        self._y_from_window = self.output_activation == 'linear' and windows is not None
+        if self.output_activation == 'zscore' and y_train.ndim == 2:
+            std = y_train.std(axis=0)
+            self._y_mean = y_train.mean(axis=0).astype(np.float32)
+            self._y_std = np.where(std < 1e-8, 1.0, std).astype(np.float32)
+        else:
+            if self._y_from_window:
+                y_train = y_train - self._window_level(windows, y_train.ndim)
+            centred = self.output_activation in ('linear', 'zscore')
+            self._y_mean = float(y_train.mean()) if centred else 0.0
+            self._y_std = target_loss_scale(y_train)
+        return ((y_train - self._y_mean) / self._y_std).astype(np.float32)
+
+    def _window_level(self, windows: np.ndarray, ndim: int) -> np.ndarray:
+        """Mean of the target channel over each window's past block, shaped
+        to broadcast against a target or forecast of ``ndim`` dimensions."""
+        past = self._past_window_size or windows.shape[1]
+        level = windows[:, :past, 0].mean(axis=1, dtype=np.float64)
+        return level[:, None] if ndim == 2 else level
+
+    def _in_target_units(self, predictions: np.ndarray, windows: np.ndarray) -> np.ndarray:
+        """Undo ``_standardise_target``. The identity for a checkpoint saved
+        before v2.66.0, unless it was a zscore one. Only zscore floors the
+        forecast at zero."""
+        predictions = predictions * self._y_std + self._y_mean
+        if self._y_from_window:
+            predictions = predictions + self._window_level(windows, predictions.ndim)
+        if self.output_activation == 'zscore':
+            predictions = np.clip(predictions, 0.0, None)
+        return predictions
 
     @staticmethod
     def _tail_val_split(n_total: int, val_split: float, gap: int = 0):

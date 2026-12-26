@@ -914,6 +914,22 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
 
     # ---- Model parameter schema (type, default, display label) ----
 
+    # v2.66.0: every default is the one the backend's constructor has
+    # (tests/unit/test_model_param_defaults.py). The page saves only values
+    # that differ from what it shows, so where the two disagreed the user
+    # saw a size or a rate that was not in use, and choosing it saved
+    # nothing. Change a default in both places.
+
+    # The loss comes from the experiment unless one is chosen here
+    # (``_apply_experiment_loss``). "experiment" is the default, so it is
+    # never stored and never reaches a backend.
+    NEURAL_LOSS_PARAM = {
+        "type": "select", "default": "experiment", "label": "Loss function",
+        "options": ["experiment", "mse", "mae", "huber"],
+        "option_labels": {"experiment": "As set in the experiment"},
+        "tunable": False,
+    }
+
     # v2.58.0: tree backends' learning rate starts at 0.01 and tree count
     # at 50. Their product bounds how far boosting can move from the
     # starting constant: at 0.001 × a few hundred rounds a tuned model was
@@ -922,65 +938,65 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
     MODEL_PARAM_SCHEMA: Dict[str, Dict[str, dict]] = {
         "lightgbm": {
             "n_estimators": {"type": "int", "default": 500, "label": "Number of trees", "min": 50, "max": 5000},
-            "max_depth": {"type": "int", "default": 6, "label": "Max tree depth", "min": 1, "max": 20},
-            "learning_rate": {"type": "float", "default": 0.05, "label": "Learning rate", "min": 0.01, "max": 1.0, "step": 0.001},
-            "num_leaves": {"type": "int", "default": 31, "label": "Max leaves", "min": 2, "max": 256},
-            "min_child_samples": {"type": "int", "default": 10, "label": "Min samples per leaf", "min": 1, "max": 100},
-            "subsample": {"type": "float", "default": 0.8, "label": "Row subsample ratio", "min": 0.1, "max": 1.0, "step": 0.05},
+            "max_depth": {"type": "int", "default": 5, "label": "Max tree depth", "min": 1, "max": 20},
+            "learning_rate": {"type": "float", "default": 0.03, "label": "Learning rate", "min": 0.01, "max": 1.0, "step": 0.001},
+            "num_leaves": {"type": "int", "default": 20, "label": "Max leaves", "min": 2, "max": 256},
+            "min_child_samples": {"type": "int", "default": 25, "label": "Min samples per leaf", "min": 1, "max": 100},
+            "subsample": {"type": "float", "default": 0.7, "label": "Row subsample ratio", "min": 0.1, "max": 1.0, "step": 0.05},
             "colsample_bytree": {"type": "float", "default": 0.8, "label": "Column subsample ratio", "min": 0.1, "max": 1.0, "step": 0.05},
-            "reg_alpha": {"type": "float", "default": 0.1, "label": "L1 regularisation", "min": 0.0, "max": 10.0, "step": 0.01},
-            "reg_lambda": {"type": "float", "default": 0.1, "label": "L2 regularisation", "min": 0.0, "max": 10.0, "step": 0.01},
+            "reg_alpha": {"type": "float", "default": 0.5, "label": "L1 regularisation", "min": 0.0, "max": 10.0, "step": 0.01},
+            "reg_lambda": {"type": "float", "default": 1.0, "label": "L2 regularisation", "min": 0.0, "max": 10.0, "step": 0.01},
         },
         "xgboost": {
             "n_estimators": {"type": "int", "default": 500, "label": "Number of trees", "min": 50, "max": 5000},
-            "max_depth": {"type": "int", "default": 6, "label": "Max tree depth", "min": 1, "max": 20},
-            "learning_rate": {"type": "float", "default": 0.05, "label": "Learning rate", "min": 0.01, "max": 1.0, "step": 0.001},
-            "subsample": {"type": "float", "default": 0.8, "label": "Row subsample ratio", "min": 0.1, "max": 1.0, "step": 0.05},
+            "max_depth": {"type": "int", "default": 5, "label": "Max tree depth", "min": 1, "max": 20},
+            "learning_rate": {"type": "float", "default": 0.03, "label": "Learning rate", "min": 0.01, "max": 1.0, "step": 0.001},
+            "subsample": {"type": "float", "default": 0.7, "label": "Row subsample ratio", "min": 0.1, "max": 1.0, "step": 0.05},
             "colsample_bytree": {"type": "float", "default": 0.8, "label": "Column subsample ratio", "min": 0.1, "max": 1.0, "step": 0.05},
-            "reg_alpha": {"type": "float", "default": 0.1, "label": "L1 regularisation", "min": 0.0, "max": 10.0, "step": 0.01},
+            "reg_alpha": {"type": "float", "default": 0.5, "label": "L1 regularisation", "min": 0.0, "max": 10.0, "step": 0.01},
             "reg_lambda": {"type": "float", "default": 1.0, "label": "L2 regularisation", "min": 0.0, "max": 10.0, "step": 0.01},
         },
         "lstm": {
-            "hidden_size": {"type": "int", "default": 64, "label": "Hidden size", "min": 8, "max": 512},
-            "num_layers": {"type": "int", "default": 2, "label": "LSTM layers", "min": 1, "max": 8},
-            "dropout": {"type": "float", "default": 0.2, "label": "Dropout", "min": 0.0, "max": 0.8, "step": 0.05},
+            "hidden_size": {"type": "int", "default": 32, "label": "Hidden size", "min": 8, "max": 512},
+            "num_layers": {"type": "int", "default": 1, "label": "LSTM layers", "min": 1, "max": 8},
+            "dropout": {"type": "float", "default": 0.1, "label": "Dropout", "min": 0.0, "max": 0.8, "step": 0.05},
             "learning_rate": {"type": "float", "default": 2e-4, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
             "batch_size": {"type": "int", "default": 64, "label": "Batch size", "min": 8, "max": 512, "tunable": False},
-            "loss_fn": {"type": "select", "default": "mse", "label": "Loss function", "options": ["mse", "mae", "huber"], "tunable": False},
+            "loss_fn": NEURAL_LOSS_PARAM,
         },
         "cnn": {
-            "n_filters": {"type": "int", "default": 32, "label": "Filters per layer", "min": 8, "max": 128},
+            "n_filters": {"type": "int", "default": 16, "label": "Filters per layer", "min": 8, "max": 128},
             "kernel_size": {"type": "int", "default": 3, "label": "Kernel size", "min": 2, "max": 7},
             "n_layers": {"type": "int", "default": 4, "label": "Conv layers", "min": 1, "max": 8},
             "dilation_base": {"type": "int", "default": 2, "label": "Dilation base", "min": 1, "max": 3},
-            "dropout": {"type": "float", "default": 0.2, "label": "Dropout", "min": 0.0, "max": 0.8, "step": 0.05},
+            "dropout": {"type": "float", "default": 0.15, "label": "Dropout", "min": 0.0, "max": 0.8, "step": 0.05},
             "learning_rate": {"type": "float", "default": 2e-4, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
             "batch_size": {"type": "int", "default": 64, "label": "Batch size", "min": 8, "max": 512, "tunable": False},
-            "loss_fn": {"type": "select", "default": "mse", "label": "Loss function", "options": ["mse", "mae", "huber"], "tunable": False},
+            "loss_fn": NEURAL_LOSS_PARAM,
         },
         "dlinear": {
-            "kernel_size": {"type": "int", "default": 25, "label": "Decomposition kernel", "min": 3, "max": 101},
-            "learning_rate": {"type": "float", "default": 2e-4, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
+            "kernel_size": {"type": "int", "default": 13, "label": "Decomposition kernel", "min": 3, "max": 101},
+            "learning_rate": {"type": "float", "default": 5e-4, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
             "batch_size": {"type": "int", "default": 64, "label": "Batch size", "min": 8, "max": 512, "tunable": False},
-            "loss_fn": {"type": "select", "default": "mse", "label": "Loss function", "options": ["mse", "mae", "huber"], "tunable": False},
+            "loss_fn": NEURAL_LOSS_PARAM,
         },
         "nbeats": {
-            "hidden_size": {"type": "int", "default": 64, "label": "Hidden size", "min": 8, "max": 256},
+            "hidden_size": {"type": "int", "default": 32, "label": "Hidden size", "min": 8, "max": 256},
             "n_stacks": {"type": "int", "default": 2, "label": "Stacks", "min": 1, "max": 4},
             "blocks_per_stack": {"type": "int", "default": 2, "label": "Blocks per stack", "min": 1, "max": 4},
             "n_fc_layers": {"type": "int", "default": 4, "label": "FC layers per block", "min": 1, "max": 6},
             "learning_rate": {"type": "float", "default": 2e-4, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
             "batch_size": {"type": "int", "default": 64, "label": "Batch size", "min": 8, "max": 512, "tunable": False},
-            "loss_fn": {"type": "select", "default": "mse", "label": "Loss function", "options": ["mse", "mae", "huber"], "tunable": False},
+            "loss_fn": NEURAL_LOSS_PARAM,
         },
         "nhits": {
-            "hidden_size": {"type": "int", "default": 64, "label": "Hidden size", "min": 8, "max": 512},
+            "hidden_size": {"type": "int", "default": 32, "label": "Hidden size", "min": 8, "max": 512},
             "n_stacks": {"type": "int", "default": 3, "label": "Stacks", "min": 1, "max": 8},
             "blocks_per_stack": {"type": "int", "default": 1, "label": "Blocks per stack", "min": 1, "max": 8},
             "n_fc_layers": {"type": "int", "default": 4, "label": "FC layers per block", "min": 1, "max": 8},
             "learning_rate": {"type": "float", "default": 2e-4, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
             "batch_size": {"type": "int", "default": 64, "label": "Batch size", "min": 8, "max": 512, "tunable": False},
-            "loss_fn": {"type": "select", "default": "mse", "label": "Loss function", "options": ["mse", "mae", "huber"], "tunable": False},
+            "loss_fn": NEURAL_LOSS_PARAM,
         },
         "tide": {
             "hidden_size": {"type": "int", "default": 64, "label": "Hidden size", "min": 8, "max": 512},
@@ -989,7 +1005,7 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
             "dropout": {"type": "float", "default": 0.2, "label": "Dropout", "min": 0.0, "max": 0.8, "step": 0.05},
             "learning_rate": {"type": "float", "default": 2e-4, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
             "batch_size": {"type": "int", "default": 64, "label": "Batch size", "min": 8, "max": 512, "tunable": False},
-            "loss_fn": {"type": "select", "default": "mse", "label": "Loss function", "options": ["mse", "mae", "huber"], "tunable": False},
+            "loss_fn": NEURAL_LOSS_PARAM,
         },
         "tsmixer": {
             "n_mixer_layers": {"type": "int", "default": 4, "label": "Mixer layers", "min": 1, "max": 12},
@@ -997,25 +1013,25 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
             "dropout": {"type": "float", "default": 0.2, "label": "Dropout", "min": 0.0, "max": 0.8, "step": 0.05},
             "learning_rate": {"type": "float", "default": 2e-4, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
             "batch_size": {"type": "int", "default": 64, "label": "Batch size", "min": 8, "max": 512, "tunable": False},
-            "loss_fn": {"type": "select", "default": "mse", "label": "Loss function", "options": ["mse", "mae", "huber"], "tunable": False},
+            "loss_fn": NEURAL_LOSS_PARAM,
         },
         "sparsetsf": {
             "period_len": {"type": "int", "default": 48, "label": "Period length", "min": 2, "max": 336},
-            "dropout": {"type": "float", "default": 0.1, "label": "Dropout", "min": 0.0, "max": 0.8, "step": 0.05},
-            "learning_rate": {"type": "float", "default": 2e-4, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
+            "dropout": {"type": "float", "default": 0.05, "label": "Dropout", "min": 0.0, "max": 0.8, "step": 0.05},
+            "learning_rate": {"type": "float", "default": 5e-4, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
             "batch_size": {"type": "int", "default": 64, "label": "Batch size", "min": 8, "max": 512, "tunable": False},
-            "loss_fn": {"type": "select", "default": "mse", "label": "Loss function", "options": ["mse", "mae", "huber"], "tunable": False},
+            "loss_fn": NEURAL_LOSS_PARAM,
         },
         "patchtst": {
             "patch_len": {"type": "int", "default": 8, "label": "Patch length", "min": 2, "max": 48},
             "stride": {"type": "int", "default": 4, "label": "Stride", "min": 1, "max": 24},
-            "d_model": {"type": "int", "default": 32, "label": "Model dimension", "min": 8, "max": 256},
-            "n_heads": {"type": "int", "default": 4, "label": "Attention heads", "min": 1, "max": 16},
-            "n_encoder_layers": {"type": "int", "default": 2, "label": "Encoder layers", "min": 1, "max": 8},
+            "d_model": {"type": "int", "default": 16, "label": "Model dimension", "min": 8, "max": 256},
+            "n_heads": {"type": "int", "default": 2, "label": "Attention heads", "min": 1, "max": 16},
+            "n_encoder_layers": {"type": "int", "default": 1, "label": "Encoder layers", "min": 1, "max": 8},
             "dropout": {"type": "float", "default": 0.2, "label": "Dropout", "min": 0.0, "max": 0.8, "step": 0.05},
             "learning_rate": {"type": "float", "default": 2e-4, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
             "batch_size": {"type": "int", "default": 64, "label": "Batch size", "min": 8, "max": 512, "tunable": False},
-            "loss_fn": {"type": "select", "default": "mse", "label": "Loss function", "options": ["mse", "mae", "huber"], "tunable": False},
+            "loss_fn": NEURAL_LOSS_PARAM,
         },
         "itransformer": {
             "d_model": {"type": "int", "default": 32, "label": "Model dimension", "min": 8, "max": 256},
@@ -1025,7 +1041,7 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
             "dropout": {"type": "float", "default": 0.2, "label": "Dropout", "min": 0.0, "max": 0.8, "step": 0.05},
             "learning_rate": {"type": "float", "default": 2e-4, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
             "batch_size": {"type": "int", "default": 64, "label": "Batch size", "min": 8, "max": 512, "tunable": False},
-            "loss_fn": {"type": "select", "default": "mse", "label": "Loss function", "options": ["mse", "mae", "huber"], "tunable": False},
+            "loss_fn": NEURAL_LOSS_PARAM,
         },
         "crossformer": {
             "seg_len": {"type": "int", "default": 6, "label": "Segment length", "min": 2, "max": 48},
@@ -1035,7 +1051,7 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
             "dropout": {"type": "float", "default": 0.2, "label": "Dropout", "min": 0.0, "max": 0.8, "step": 0.05},
             "learning_rate": {"type": "float", "default": 2e-4, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
             "batch_size": {"type": "int", "default": 64, "label": "Batch size", "min": 8, "max": 512, "tunable": False},
-            "loss_fn": {"type": "select", "default": "mse", "label": "Loss function", "options": ["mse", "mae", "huber"], "tunable": False},
+            "loss_fn": NEURAL_LOSS_PARAM,
         },
         "timesnet": {
             "d_model": {"type": "int", "default": 16, "label": "Model dimension", "min": 8, "max": 256},
@@ -1044,7 +1060,7 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
             "dropout": {"type": "float", "default": 0.2, "label": "Dropout", "min": 0.0, "max": 0.8, "step": 0.05},
             "learning_rate": {"type": "float", "default": 2e-4, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
             "batch_size": {"type": "int", "default": 64, "label": "Batch size", "min": 8, "max": 512, "tunable": False},
-            "loss_fn": {"type": "select", "default": "mse", "label": "Loss function", "options": ["mse", "mae", "huber"], "tunable": False},
+            "loss_fn": NEURAL_LOSS_PARAM,
         },
         "catboost": {
             # CatBoost builds oblivious (symmetric) trees, so every
@@ -1069,18 +1085,18 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
             "dropout": {"type": "float", "default": 0.1, "label": "Dropout", "min": 0.0, "max": 0.8, "step": 0.05},
             "learning_rate": {"type": "float", "default": 2e-4, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
             "batch_size": {"type": "int", "default": 64, "label": "Batch size", "min": 8, "max": 512, "tunable": False},
-            "loss_fn": {"type": "select", "default": "mse", "label": "Loss function", "options": ["mse", "mae", "huber"], "tunable": False},
+            "loss_fn": NEURAL_LOSS_PARAM,
         },
         "nlinear": {
             "learning_rate": {"type": "float", "default": 5e-4, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
             "batch_size": {"type": "int", "default": 64, "label": "Batch size", "min": 8, "max": 512, "tunable": False},
-            "loss_fn": {"type": "select", "default": "mse", "label": "Loss function", "options": ["mse", "mae", "huber"], "tunable": False},
+            "loss_fn": NEURAL_LOSS_PARAM,
         },
         "fits": {
             "cutoff_ratio": {"type": "float", "default": 0.25, "label": "Frequency cutoff ratio", "min": 0.05, "max": 0.95, "step": 0.05},
-            "learning_rate": {"type": "float", "default": 5e-4, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
+            "learning_rate": {"type": "float", "default": 0.01, "label": "Learning rate", "min": 1e-6, "max": 0.05, "step": 1e-5},
             "batch_size": {"type": "int", "default": 64, "label": "Batch size", "min": 8, "max": 512, "tunable": False},
-            "loss_fn": {"type": "select", "default": "mse", "label": "Loss function", "options": ["mse", "mae", "huber"], "tunable": False},
+            "loss_fn": NEURAL_LOSS_PARAM,
         },
         "timemixer": {
             "n_scales": {"type": "int", "default": 3, "label": "Multiscale levels", "min": 1, "max": 6},
@@ -1091,7 +1107,7 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
             "dropout": {"type": "float", "default": 0.1, "label": "Dropout", "min": 0.0, "max": 0.8, "step": 0.05},
             "learning_rate": {"type": "float", "default": 5e-4, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
             "batch_size": {"type": "int", "default": 64, "label": "Batch size", "min": 8, "max": 512, "tunable": False},
-            "loss_fn": {"type": "select", "default": "mse", "label": "Loss function", "options": ["mse", "mae", "huber"], "tunable": False},
+            "loss_fn": NEURAL_LOSS_PARAM,
         },
         "tft": {
             "hidden_size": {"type": "int", "default": 32, "label": "Hidden size", "min": 8, "max": 256},
@@ -1100,7 +1116,7 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
             "dropout": {"type": "float", "default": 0.1, "label": "Dropout", "min": 0.0, "max": 0.8, "step": 0.05},
             "learning_rate": {"type": "float", "default": 5e-4, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
             "batch_size": {"type": "int", "default": 64, "label": "Batch size", "min": 8, "max": 512, "tunable": False},
-            "loss_fn": {"type": "select", "default": "mse", "label": "Loss function", "options": ["mse", "mae", "huber"], "tunable": False},
+            "loss_fn": NEURAL_LOSS_PARAM,
         },
         "timexer": {
             "patch_len": {"type": "int", "default": 8, "label": "Patch length", "min": 2, "max": 48},
@@ -1111,7 +1127,7 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
             "dropout": {"type": "float", "default": 0.2, "label": "Dropout", "min": 0.0, "max": 0.8, "step": 0.05},
             "learning_rate": {"type": "float", "default": 2e-4, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
             "batch_size": {"type": "int", "default": 64, "label": "Batch size", "min": 8, "max": 512, "tunable": False},
-            "loss_fn": {"type": "select", "default": "mse", "label": "Loss function", "options": ["mse", "mae", "huber"], "tunable": False},
+            "loss_fn": NEURAL_LOSS_PARAM,
         },
         "moderntcn": {
             "patch_len": {"type": "int", "default": 4, "label": "Patch length", "min": 1, "max": 24},
@@ -1123,15 +1139,15 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
             "dropout": {"type": "float", "default": 0.1, "label": "Dropout", "min": 0.0, "max": 0.8, "step": 0.05},
             "learning_rate": {"type": "float", "default": 2e-4, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
             "batch_size": {"type": "int", "default": 64, "label": "Batch size", "min": 8, "max": 512, "tunable": False},
-            "loss_fn": {"type": "select", "default": "mse", "label": "Loss function", "options": ["mse", "mae", "huber"], "tunable": False},
+            "loss_fn": NEURAL_LOSS_PARAM,
         },
         "segrnn": {
             "seg_len": {"type": "int", "default": 12, "label": "Segment length", "min": 2, "max": 96},
             "d_model": {"type": "int", "default": 64, "label": "Model dimension", "min": 8, "max": 512},
             "dropout": {"type": "float", "default": 0.1, "label": "Dropout", "min": 0.0, "max": 0.8, "step": 0.05},
-            "learning_rate": {"type": "float", "default": 3e-4, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
+            "learning_rate": {"type": "float", "default": 3e-3, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
             "batch_size": {"type": "int", "default": 64, "label": "Batch size", "min": 8, "max": 512, "tunable": False},
-            "loss_fn": {"type": "select", "default": "mse", "label": "Loss function", "options": ["mse", "mae", "huber"], "tunable": False},
+            "loss_fn": NEURAL_LOSS_PARAM,
         },
         "xpatch": {
             "patch_len": {"type": "int", "default": 8, "label": "Patch length", "min": 2, "max": 48},
@@ -1139,7 +1155,7 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
             "ema_alpha": {"type": "float", "default": 0.3, "label": "EMA smoothing (alpha)", "min": 0.01, "max": 0.99, "step": 0.01},
             "learning_rate": {"type": "float", "default": 2e-4, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
             "batch_size": {"type": "int", "default": 64, "label": "Batch size", "min": 8, "max": 512, "tunable": False},
-            "loss_fn": {"type": "select", "default": "mse", "label": "Loss function", "options": ["mse", "mae", "huber"], "tunable": False},
+            "loss_fn": NEURAL_LOSS_PARAM,
         },
         # cycle_len is non-tunable for the same reason as seasonal_period on
         # the classical backends: it's a data-cadence property (steps per
@@ -1151,7 +1167,7 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
             "d_hidden": {"type": "int", "default": 64, "label": "MLP hidden size", "min": 8, "max": 512},
             "learning_rate": {"type": "float", "default": 5e-4, "label": "Learning rate", "min": 1e-6, "max": 0.01, "step": 1e-5},
             "batch_size": {"type": "int", "default": 64, "label": "Batch size", "min": 8, "max": 512, "tunable": False},
-            "loss_fn": {"type": "select", "default": "mse", "label": "Loss function", "options": ["mse", "mae", "huber"], "tunable": False},
+            "loss_fn": NEURAL_LOSS_PARAM,
         },
         # `seasonal_period` is marked non-tunable on the classical backends:
         # it's a data-cadence property (set once based on sampling rate, e.g.
@@ -1186,15 +1202,15 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
         },
         "arima": {
             "seasonal_period": {"type": "int", "default": 0, "label": "Seasonal period (steps; 0 = one day)", "min": 0, "max": 1440, "tunable": False},
-            "train_history": {"type": "int", "default": 1024, "label": "Max train history", "min": 64, "max": 8192, "tunable": False},
+            "train_history": {"type": "int", "default": 512, "label": "Max train history", "min": 64, "max": 8192, "tunable": False},
         },
         "ets": {
             "seasonal_period": {"type": "int", "default": 0, "label": "Seasonal period (steps; 0 = one day)", "min": 0, "max": 1440, "tunable": False},
-            "train_history": {"type": "int", "default": 1024, "label": "Max train history", "min": 64, "max": 8192, "tunable": False},
+            "train_history": {"type": "int", "default": 512, "label": "Max train history", "min": 64, "max": 8192, "tunable": False},
         },
         "theta": {
             "seasonal_period": {"type": "int", "default": 0, "label": "Seasonal period (steps; 0 = one day)", "min": 0, "max": 1440, "tunable": False},
-            "train_history": {"type": "int", "default": 1024, "label": "Max train history", "min": 64, "max": 8192, "tunable": False},
+            "train_history": {"type": "int", "default": 512, "label": "Max train history", "min": 64, "max": 8192, "tunable": False},
         },
         "chronos_bolt": {
             "model_name": {"type": "select", "default": "amazon/chronos-bolt-tiny", "label": "Pretrained checkpoint",
@@ -1314,7 +1330,7 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
          "description": "Gradient boosting framework optimised for speed and memory efficiency.",
          "speed": "⚡ Very Fast", "best_for": "Default choice — fast and accurate"},
         {"name": "lstm", "display_name": "LSTM", "model_type": "PyTorch",
-         "description": "Multi-layer LSTM with temporal attention and multi-horizon output head.",
+         "description": "Multi-layer LSTM with multi-horizon output head.",
          "speed": "🔶 Moderate", "best_for": "Complex temporal patterns"},
         {"name": "nbeats", "display_name": "N-BEATS", "model_type": "PyTorch",
          "description": "Neural Basis Expansion with doubly-residual stacking.",
@@ -1344,7 +1360,7 @@ def create_app(config_path: Optional[Path] = None) -> FastAPI:
          "description": "Ordered boosting with oblivious symmetric trees.",
          "speed": "⚡ Fast", "best_for": "Noisy or covariate-rich tabular data"},
         {"name": "gru", "display_name": "GRU", "model_type": "PyTorch",
-         "description": "Gated Recurrent Unit with temporal attention — lighter LSTM.",
+         "description": "Gated Recurrent Unit — lighter LSTM.",
          "speed": "🔶 Moderate", "best_for": "Same as LSTM but with fewer parameters"},
         {"name": "nlinear", "display_name": "NLinear", "model_type": "PyTorch",
          "description": "Single linear layer with last-value subtraction (Zeng et al. 2023).",

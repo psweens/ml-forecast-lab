@@ -6,7 +6,7 @@ Implements the FITS (Frequency-domain Interpolation for Time Series) model from:
   https://openreview.net/forum?id=bWcnvZ3qMb
 
 FITS works in the complex frequency domain:
-  1. Real FFT of the input window.
+  1. Real FFT of the window's past block (the future block holds no target).
   2. Low-pass filter — keep only the lowest k frequency bins (cutoff_ratio).
   3. A single complex linear layer maps low-freq input bins to low-freq
      output bins for the (input + horizon) length.
@@ -68,14 +68,26 @@ class _ComplexLinear(nn.Module):
 
 
 class _FITSNet(nn.Module):
-    """FITS: low-pass complex linear in frequency domain."""
+    """FITS: low-pass complex linear in frequency domain.
+
+    ``past_only`` (v2.66.0) transforms the past block alone, as published.
+    The whole window was transformed before. Its future block holds a zero
+    for the target, so the mean that is removed and added back was that of
+    a window half observed and half zero, about half the recent level, and
+    forecasts came out 26% to 36% low in every unit. False only for a
+    checkpoint saved before that.
+    """
 
     def __init__(self, seq_len: int, n_channels: int, n_horizons: int,
                  cutoff_ratio: float = 0.25,
                  output_activation: str = 'linear', sigmoid_scale: float = 1.0,
                  use_revin: bool = True, target_channel: int = 0,
-                 past_window_size: Optional[int] = None):
+                 past_window_size: Optional[int] = None,
+                 past_only: bool = True):
         super().__init__()
+        self.past_only = past_only
+        if past_only and past_window_size is not None:
+            seq_len = min(past_window_size, seq_len)
         self.use_revin = use_revin
         self.revin = (
             _RevIN(n_channels, target_channel=target_channel, affine=True)
@@ -102,7 +114,9 @@ class _FITSNet(nn.Module):
         self.activation = _build_activation(output_activation, scale=sigmoid_scale)
 
     def forward(self, x: "torch.Tensor") -> "torch.Tensor":
-        # x: (batch, seq_len, n_channels)
+        # x: (batch, window, n_channels)
+        if self.past_only:
+            x = x[:, :self.seq_len, :]
         if self.revin is not None:
             x = self.revin.normalize(x, past_window_size=self.past_window_size)
         # Per-window per-channel mean removal — FITS's standard preprocessing,
@@ -160,7 +174,7 @@ class FITSModel(ForecastModel):
     def __init__(
         self,
         cutoff_ratio: float = 0.25,
-        learning_rate: float = 5e-4,
+        learning_rate: float = 1e-2,
         epochs: int = 100,
         batch_size: int = 64,
         sequence_length: Optional[int] = None,
@@ -220,7 +234,8 @@ class FITSModel(ForecastModel):
             n_samples, seq_len, n_features_per_step
         )
 
-    def _build_model(self, seq_len: int, n_channels: int, n_horizons: int) -> "_FITSNet":
+    def _build_model(self, seq_len: int, n_channels: int, n_horizons: int,
+                     past_only: bool = True) -> "_FITSNet":
         _eff = ('linear' if (self.use_revin and self.output_activation == 'zscore')
                 else self.output_activation)
         return _FITSNet(
@@ -231,6 +246,7 @@ class FITSModel(ForecastModel):
             use_revin=self.use_revin,
             target_channel=self.target_channel,
             past_window_size=self._past_window_size,
+            past_only=past_only,
         )
 
     def fit(self, X_train: np.ndarray, y_train: np.ndarray,
@@ -301,9 +317,7 @@ class FITSModel(ForecastModel):
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             optimiser, T_max=self.epochs, eta_min=1e-6,
         )
-        _loss_map = {'mse': nn.MSELoss, 'mae': nn.L1Loss,
-                     'l1': nn.L1Loss, 'huber': nn.SmoothL1Loss}
-        criterion = _loss_map.get(self.loss_fn, nn.MSELoss)(reduction='none')
+        criterion = self._point_loss(y_tr)
 
         best_val_loss = float("inf")
         # v2.40.12: best_val_loss tracks raw val_loss (for the
@@ -448,6 +462,7 @@ class FITSModel(ForecastModel):
             "y_mean": self._y_mean,
             "y_std": self._y_std,
             "past_window_size": self._past_window_size,
+            "past_only": self._model.past_only,
         }, path)
         logger.info(f"Saved FITS model to {path}")
 
@@ -464,8 +479,11 @@ class FITSModel(ForecastModel):
         self._y_std = data.get("y_std", 1.0)
         self._past_window_size = data.get("past_window_size")
         if self._seq_len is not None and self._n_channels is not None:
-            self._model = self._build_model(self._seq_len, self._n_channels,
-                                            self._n_horizons)
+            self._model = self._build_model(
+                self._seq_len, self._n_channels, self._n_horizons,
+                # Absent before v2.66.0, when the whole window was read.
+                past_only=bool(data.get("past_only", False)),
+            )
             self._model.load_state_dict(data["state_dict"])
             self._model.eval()
         self._is_fitted = True
