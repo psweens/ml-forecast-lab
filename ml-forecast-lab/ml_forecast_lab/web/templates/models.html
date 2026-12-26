@@ -53,7 +53,10 @@
                 {% if model.name in param_schema %}
                 {% set schema = param_schema[model.name] %}
                 {% set overrides = model_overrides.get(model.name, {}) %}
-                <form id="form-{{ model.name }}" onsubmit="saveParams(event, '{{ model.name }}')">
+                {# v2.66.0: novalidate. The browser counts a number's allowed steps
+                   from its minimum, so it rejected every neural learning rate,
+                   the default included, and Save did nothing. #}
+                <form id="form-{{ model.name }}" novalidate onsubmit="saveParams(event, '{{ model.name }}')">
                     {% for param_name, spec in schema.items() %}
                     {% set current_val = overrides.get(param_name, spec.default) %}
                     {% set is_overridden = param_name in overrides %}
@@ -66,7 +69,7 @@
                         <select class="param-input" id="param-{{ model.name }}-{{ param_name }}"
                                 name="{{ param_name }}" data-default="{{ spec.default }}">
                             {% for opt in spec.options %}
-                            <option value="{{ opt }}" {% if opt == current_val %}selected{% endif %}>{{ opt }}</option>
+                            <option value="{{ opt }}" {% if opt == current_val %}selected{% endif %}>{{ spec.get('option_labels', {}).get(opt, opt) }}</option>
                             {% endfor %}
                         </select>
                         {% elif spec.type == 'bool' %}

@@ -53,6 +53,17 @@ again, because neural models can rank differently.
   **Models** page, or tune the model again, to benefit.
 - [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-flat-neural-forecasts.md)
 
+**The Models page shows the settings in use, and saves what you choose.**
+
+- For 12 models, including LightGBM, XGBoost, LSTM and CNN, some defaults
+  shown were not the real ones, and choosing a value already shown saved
+  nothing. The real defaults have not changed.
+- **Loss function** now reads "As set in the experiment" unless you choose one.
+- **Save** did nothing for neural models, although changes were saved as you
+  typed. It works now.
+- Tuning now compares its results with the real defaults.
+- If you relied on a value shown on this page, set it again.
+
 ## 2.65.0
 
 **After updating:** nothing retrains. The figures on the Forecast Accuracy

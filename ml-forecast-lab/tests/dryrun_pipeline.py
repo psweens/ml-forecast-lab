@@ -138,9 +138,10 @@ def check_model_dryrun(name, model_cls, schema, registry, sequence_inputs, flat_
     if not isinstance(baseline_params, dict):
         return False, notes + [f"get_params() returned {type(baseline_params).__name__}, expected dict"]
 
-    # 4. set_params accepts every schema default value
+    # 4. set_params accepts every schema default value ("experiment" is the
+    # page's way of saying the loss is not set here; it is never stored)
     defaults = {pname: spec.get("default") for pname, spec in schema.items()
-                if spec.get("default") is not None}
+                if spec.get("default") not in (None, "experiment")}
     try:
         model.set_params(**defaults)
     except Exception as e:

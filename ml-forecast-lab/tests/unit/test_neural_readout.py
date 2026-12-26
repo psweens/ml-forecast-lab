@@ -155,18 +155,10 @@ def test_fits_starts_from_the_recent_level(data):
         model.predict_sequence(X_te), np.repeat(level[:, None], HORIZON, axis=1), rtol=1e-4)
 
 
-def test_settings_show_the_learning_rate_in_use():
-    """FITS and SegRNN stopped far short of a fit at their old rates. The
-    Settings tab has its own copy of the default and saves only what differs
-    from it."""
-    from fastapi.testclient import TestClient
-    from ml_forecast_lab.web.app import create_app
-
-    shown = TestClient(create_app()).get("/api/models/params").json()
-    for name, cls, rate in (("fits", FITSModel, 0.01), ("segrnn", SegRNNModel, 0.003)):
-        assert cls().learning_rate == rate
-        assert shown[name]["defaults"]["learning_rate"] == rate
-        assert shown[name]["schema"]["learning_rate"]["max"] > rate
+def test_learning_rates_that_reach_a_fit():
+    """FITS and SegRNN stopped far short of one at 0.0005 and 0.0003."""
+    assert FITSModel().learning_rate == 0.01
+    assert SegRNNModel().learning_rate == 0.003
 
 
 class TestCheckpoints:
