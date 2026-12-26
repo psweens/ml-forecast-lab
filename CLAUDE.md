@@ -27,7 +27,7 @@ test imports resolve from the working directory.
 cd ml-forecast-lab
 pip install -r requirements.txt -r tests/requirements-dev.txt   # full deps (torch is large)
 
-python -m pytest tests/unit/ -v --tb=short          # unit suite (what CI runs; ~30 s)
+python -m pytest tests/unit/ -v --tb=short          # unit suite (what CI runs; ~3 min)
 python -m pytest tests/smoke/ -v --tb=short         # FastAPI UI/API gate (~10 s, web deps only)
 python -m pytest tests/integration/ -v --tb=short   # real train→predict→publish path (~3–4 min)
 
@@ -100,12 +100,21 @@ session would want. Deep design rationale lives there too — see the CHANGELOG 
 The version lives in **two places that must agree**: `ml-forecast-lab/config.yaml` (`version:`)
 and `ml_forecast_lab/__init__.py` (`__version__`). `release.yml` refuses a tag whose name
 (`v<version>`) doesn't match `config.yaml`, and the **tag annotation body becomes the GitHub
-release notes** — write it at tag time. HA Supervisor reads `config.yaml` off `main` to offer
-users the update, and updating the add-on restarts it; the model-cache `schema_version` gate in
-`_restore_cached_models` then decides whether cached models survive or retrain. Bump that schema
-version whenever a change alters what a cached model would be fed at inference relative to what it
-was trained on (a training-side feature or window change). An inference-only fix that brings the
-inputs back in line with training needs none — a retrain would rebuild the same model (v2.54.0).
+release notes** — write it at tag time: `git tag -a v<version> <merge commit>
+--cleanup=verbatim -F <file>`, where the file holds that version's CHANGELOG section. A
+lightweight tag publishes the commit message instead, and without `verbatim` git strips the
+`###` headings.
+
+HA Supervisor reads `config.yaml` off `main` to offer users the update, and updating the add-on
+restarts it; the model-cache `schema_version` gate in `_restore_cached_models` then decides
+whether cached models survive or retrain. Bump that schema version whenever a change alters what
+a cached model would be fed at inference relative to what it was trained on (a training-side
+feature or window change). Two kinds of change need no bump:
+
+- An inference-only fix that brings the inputs back in line with training — a retrain would
+  rebuild the same model (v2.54.0).
+- A new network inside a backend, if the checkpoint records which network it holds and one
+  without that key still loads the old network (`readout`, `past_only`; v2.66.0).
 
 Release commits follow `v<version>: lowercase one-line summary`.
 
@@ -139,10 +148,11 @@ preference. A `Co-Authored-By:` trailer on commits is fine.
 
 A PR that changes behaviour updates every shelf it touches in that same PR —
 CHANGELOG entry, `README.md`/`DOCS.md` where user-visible, `docs/` where the
-design changed — never as a follow-up. The backend-count guard
-(`tests/unit/test_backend_count.py`) is the enforced instance of this rule;
-for everything else it is convention, so check before pushing: does any prose
-still describe the old behaviour?
+design changed — never as a follow-up. Two tests enforce part of this rule:
+`test_backend_count.py` (backend counts in prose) and
+`test_model_param_defaults.py` (defaults on the Models page). The rest is
+convention, so check before pushing: does any prose still describe the old
+behaviour?
 
 ## CHANGELOG conventions (read before writing an entry)
 
@@ -246,6 +256,17 @@ Example:
   `*_missing`.
 - `np.nan_to_num` at feature-matrix boundaries goes through `_nan_to_num_guarded` only; a bare
   call is a silent bug-absorber (that's how the v2.27.10 regression survived a release).
+- A neural forecast does not depend on the sensor's unit. Point losses go through
+  `ForecastModel._point_loss`, which measures residuals in standard deviations of the training
+  target. A bare `SmoothL1Loss` has its threshold in the sensor's unit, so a load in W is fitted
+  to its median and forecast low (v2.66.0). `loss_fn: dilate` is the known exception.
+- The output layer of CNN, LSTM, GRU and Crossformer reads the encoder at the last past step
+  (`base.last_past_step`), and PatchTST's reads every past patch. Neither may get an average over
+  the past block: over a whole day the calendar channels average out and the forecast goes flat.
+  The future block holds no observed target, so no level may be taken over it (v2.66.0).
+- `MODEL_PARAM_SCHEMA` (`web/app.py`) is a copy of the backends' constructor defaults. The Models
+  page saves only what differs from it and tuning takes its default run from it, so a changed
+  constructor default changes there too.
 - Coverage/diagnostic thresholds are fixed constants, not config knobs.
 
 ## Testing conventions
