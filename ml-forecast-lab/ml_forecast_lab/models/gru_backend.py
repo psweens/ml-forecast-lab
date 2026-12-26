@@ -266,9 +266,7 @@ class GRUModel(ForecastModel):
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             optimiser, T_max=self.epochs, eta_min=1e-6,
         )
-        _loss_map = {'mse': nn.MSELoss, 'mae': nn.L1Loss,
-                     'l1': nn.L1Loss, 'huber': nn.SmoothL1Loss}
-        criterion = _loss_map.get(self.loss_fn, nn.MSELoss)(reduction='none')
+        criterion = self._point_loss(y_tr)
 
         best_val_loss = float("inf")
         # v2.40.12: best_val_loss tracks raw val_loss (for the

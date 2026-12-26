@@ -1,5 +1,37 @@
 # Changelog
 
+## 2.66.0
+
+**After updating:** nothing retrains straight away. Neural models pick the
+change up at their next scheduled retrain. For a sensor in W, run a
+benchmark again after that, because neural models can rank differently.
+
+### Fixed
+
+**Neural models no longer forecast too low for a sensor in W.**
+
+- CNN, LSTM, DLinear and the other neural models forecast a household load
+  in W 5% to 18% too low in tests on London homes. The same load in kWh was
+  right to within 2%.
+- Loads that are off most of the time, such as hot water, were affected
+  most: 46% to 91% too low in W, and 20% to 37% in kW.
+- A sensor now gets the same forecast in W, kW or kWh. In the same tests
+  the homes come out within 2% and hot water 4% to 13% low.
+- MAE for a sensor in W can rise by 5% to 9%. The old forecasts were nearer
+  a typical half-hour, and missed the total.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-neural-loss-units.md)
+
+**N-BEATS and N-HiTS follow the day for sensors in W, and for temperatures.**
+
+- For a sensor in W both models published a nearly flat line about half the
+  true level, and close to zero for hot water. A room temperature was
+  forecast with about three times the error it needed to have.
+- Both now start from the sensor's recent level, so they are as accurate in
+  W as in kWh.
+- In tests on ten homes their forecasts in kWh, which ran about 4% high,
+  are now within 1% on average.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-neural-loss-units.md)
+
 ## 2.65.0
 
 **After updating:** nothing retrains. The figures on the Forecast Accuracy
