@@ -201,7 +201,13 @@ means over the six households in W with the new loss:
 | LSTM | 0.498 | 0.458 | 0.709 | 0.621 | 0.07 | 0.33 |
 | GRU | 0.499 | 0.454 | 0.717 | 0.621 | 0.05 | 0.34 |
 
-CRPS falls in all 18 pairs of household and backend, by 2% to 16%. A decoder
+CRPS falls in all 18 pairs of household and backend, by 2% to 16%. For
+comparison, on the same households repeating the day before scores 0.465 and
+LightGBM 0.421: the three backends go from behind the first to about level
+with it or just ahead. On two draws each of simulated series the mean CRPS
+of the three goes from 0.412 to 0.288 for solar, from 0.514 to 0.481 for a
+household load and from 0.328 to 0.324 for hot water, lower in every pair.
+CNN and LSTM come out up to four points lower in level on hot water. A decoder
 that reads the encoder at every future step does as well (0.461, 0.461 and
 0.466) but only with a learning rate five times higher. Neither is in this
 release: the change alters the network, so cached models would have to
