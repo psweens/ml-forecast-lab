@@ -8,7 +8,7 @@ On the modest sequence lengths typical of HA sensors GRU often matches LSTM
 quality at a fraction of the training cost, which makes it a useful default
 recurrent option to compare against.
 
-This backend mirrors the LSTM backend's surface (temporal attention, RevIN,
+This backend mirrors the LSTM backend's surface (last-step readout, RevIN,
 multi-horizon dense head, composite-horizon loss) so direct A/B comparisons
 between the two recurrent families are clean.
 """
@@ -22,7 +22,8 @@ from typing import Any, Dict, Optional
 import numpy as np
 
 from .base import (
-    ForecastModel, _build_activation, _resolve_sigmoid_scale, _RevIN, load_torch_checkpoint,
+    ForecastModel, _build_activation, _resolve_sigmoid_scale, _RevIN, last_past_step,
+    load_torch_checkpoint,
 )
 
 logger = logging.getLogger(__name__)
@@ -64,14 +65,22 @@ class _TemporalAttention(nn.Module):
 
 
 class _GRUNet(nn.Module):
-    """PyTorch GRU with LayerNorm, temporal attention, MLP head."""
+    """PyTorch GRU with LayerNorm and an MLP head.
+
+    v2.66.0: the head reads the encoder at the last past step
+    (``readout='last'``, see ``base.last_past_step``). ``'pooled'`` is the
+    attention-weighted average over the past block of a checkpoint saved
+    before that.
+    """
 
     def __init__(self, input_size: int, hidden_size: int, num_layers: int,
                  dropout: float, n_horizons: int = 1,
                  output_activation: str = 'linear', sigmoid_scale: float = 1.0,
                  use_revin: bool = True, target_channel: int = 0,
-                 past_window_size: Optional[int] = None):
+                 past_window_size: Optional[int] = None,
+                 readout: str = 'last'):
         super().__init__()
+        self.readout = readout
         self.n_horizons = n_horizons
         self.use_revin = use_revin
         self.revin = (
@@ -87,7 +96,8 @@ class _GRUNet(nn.Module):
             batch_first=True,
             dropout=dropout if num_layers > 1 else 0.0,
         )
-        self.attention = _TemporalAttention(hidden_size)
+        if readout == 'pooled':
+            self.attention = _TemporalAttention(hidden_size)
         head_hidden = max(hidden_size, n_horizons)
         self.head = nn.Sequential(
             nn.Linear(hidden_size, head_hidden),
@@ -102,9 +112,12 @@ class _GRUNet(nn.Module):
             x = self.revin.normalize(x, past_window_size=self.past_window_size)
         x = self.layer_norm(x)
         rnn_out, _ = self.gru(x)
-        context = self.attention(
-            rnn_out, past_window_size=self.past_window_size,
-        )
+        if self.readout == 'pooled':
+            context = self.attention(
+                rnn_out, past_window_size=self.past_window_size,
+            )
+        else:
+            context = last_past_step(rnn_out, self.past_window_size)
         out = self.head(context)
         if self.revin is not None:
             out = self.revin.denormalize(out)
@@ -116,7 +129,7 @@ class _GRUNet(nn.Module):
 
 class GRUModel(ForecastModel):
     """
-    PyTorch GRU time-series forecasting model with temporal attention.
+    PyTorch GRU time-series forecasting model.
 
     Lighter recurrent baseline than LSTM (single update gate, no cell state)
     while retaining the same surrounding training pipeline: AdamW, cosine
@@ -414,6 +427,7 @@ class GRUModel(ForecastModel):
             "y_mean": self._y_mean,
             "y_std": self._y_std,
             "past_window_size": self._past_window_size,
+            "readout": self._model.readout,
         }, path)
         logger.info(f"Saved GRU model to {path}")
 
@@ -438,6 +452,8 @@ class GRUModel(ForecastModel):
                 sigmoid_scale=self._sigmoid_scale,
                 use_revin=self.use_revin, target_channel=self.target_channel,
                 past_window_size=self._past_window_size,
+                # Absent before v2.66.0, when the past was averaged.
+                readout=data.get("readout", "pooled"),
             )
             self._model.load_state_dict(state_dict)
             self._model.eval()

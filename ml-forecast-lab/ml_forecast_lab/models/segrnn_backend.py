@@ -161,7 +161,7 @@ class SegRNNModel(ForecastModel):
         seg_len: int = 12,
         d_model: int = 64,
         dropout: float = 0.1,
-        learning_rate: float = 3e-4,
+        learning_rate: float = 3e-3,
         epochs: int = 100,
         batch_size: int = 64,
         sequence_length: Optional[int] = None,

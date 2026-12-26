@@ -2,7 +2,7 @@
 PyTorch 1D CNN forecasting model backend for ML Forecast Lab.
 
 Implements a stack of 1D causal dilated convolutions (WaveNet-style)
-with learnable positional pooling, using PyTorch with proper autograd,
+read at the last past step, using PyTorch with proper autograd,
 residual connections, cosine-annealing learning-rate schedule, best-model
 checkpointing, and early stopping. Supports multi-horizon output
 via a shared encoder and multi-output head.
@@ -18,7 +18,8 @@ from typing import Any, Dict, Optional, Tuple
 import numpy as np
 
 from .base import (
-    ForecastModel, _build_activation, _resolve_sigmoid_scale, _RevIN, load_torch_checkpoint,
+    ForecastModel, _build_activation, _resolve_sigmoid_scale, _RevIN, last_past_step,
+    load_torch_checkpoint,
 )
 
 logger = logging.getLogger(__name__)
@@ -69,14 +70,21 @@ class _WaveNetBlock(nn.Module):
 
 
 class _CNNNet(nn.Module):
-    """PyTorch WaveNet-style CNN with LayerNorm, learnable pooling, and MLP head."""
+    """PyTorch WaveNet-style CNN with LayerNorm and an MLP head.
+
+    v2.66.0: the head reads the causal stack at the last past step
+    (``readout='last'``, see ``base.last_past_step``). ``'pooled'`` is the
+    weighted average over the past block of a checkpoint saved before that.
+    """
 
     def __init__(self, input_size: int, seq_len: int, n_filters: int, kernel_size: int,
                  n_layers: int, dilation_base: int, dropout: float, n_horizons: int = 1,
                  output_activation: str = 'linear', sigmoid_scale: float = 1.0,
                  use_revin: bool = True, target_channel: int = 0,
-                 past_window_size: Optional[int] = None):
+                 past_window_size: Optional[int] = None,
+                 readout: str = 'last'):
         super().__init__()
+        self.readout = readout
         self.n_horizons = n_horizons
         self.use_revin = use_revin
         # RevIN (Kim et al. 2022): per-window instance normalisation. Handles
@@ -95,8 +103,9 @@ class _CNNNet(nn.Module):
             layers.append(_WaveNetBlock(in_ch, n_filters, kernel_size, dilation, dropout))
         self.blocks = nn.Sequential(*layers)
 
-        # Learnable positional pooling weights
-        self.pool_weights = nn.Parameter(torch.zeros(seq_len))
+        if readout == 'pooled':
+            # Learnable positional pooling weights
+            self.pool_weights = nn.Parameter(torch.zeros(seq_len))
 
         # Head hidden size must be >= n_horizons, otherwise multi-horizon
         # output gets bottlenecked and the model can only predict near-
@@ -118,21 +127,24 @@ class _CNNNet(nn.Module):
         x = x.permute(0, 2, 1)  # → (batch, channels, seq_len)
         out = self.blocks(x)  # (batch, n_filters, seq_len)
 
-        # Learnable weighted average pooling.
-        # PF5 (v2.37): mask future-position pool weights to -inf before
-        # softmax so the pooled context can't include zero-target future
-        # slots. Past-only training windows (past_window_size==seq_len
-        # or None) leave the original behaviour untouched.
-        pool_scores = self.pool_weights
-        if (self.past_window_size is not None
-                and self.past_window_size < pool_scores.size(0)):
-            mask = torch.zeros_like(pool_scores)
-            mask[self.past_window_size:] = float("-inf")
-            pool_scores = pool_scores + mask
-        weights = F.softmax(pool_scores, dim=0)  # (seq_len,)
-        pooled = (out * weights.unsqueeze(0).unsqueeze(0)).sum(dim=2)  # (batch, n_filters)
+        if self.readout == 'pooled':
+            # Learnable weighted average pooling.
+            # PF5 (v2.37): mask future-position pool weights to -inf before
+            # softmax so the pooled context can't include zero-target future
+            # slots. Past-only training windows (past_window_size==seq_len
+            # or None) leave the original behaviour untouched.
+            pool_scores = self.pool_weights
+            if (self.past_window_size is not None
+                    and self.past_window_size < pool_scores.size(0)):
+                mask = torch.zeros_like(pool_scores)
+                mask[self.past_window_size:] = float("-inf")
+                pool_scores = pool_scores + mask
+            weights = F.softmax(pool_scores, dim=0)  # (seq_len,)
+            context = (out * weights.unsqueeze(0).unsqueeze(0)).sum(dim=2)
+        else:
+            context = last_past_step(out.permute(0, 2, 1), self.past_window_size)
 
-        out = self.head(pooled)  # (batch, n_horizons)
+        out = self.head(context)  # (batch, n_filters) → (batch, n_horizons)
         if self.revin is not None:
             # Lift to target space before the activation so softplus/sigmoid/exp
             # range constraints apply on the physical scale.
@@ -148,7 +160,7 @@ class CNNModel(ForecastModel):
     PyTorch 1D Dilated Causal CNN for time-series forecasting.
 
     WaveNet-style architecture with residual connections, ReLU activation,
-    learnable positional pooling, dropout, ReduceLROnPlateau scheduling,
+    a head on the last past step, dropout, ReduceLROnPlateau scheduling,
     best-model checkpointing, and early stopping. Supports multi-horizon output.
     """
 
@@ -538,6 +550,7 @@ class CNNModel(ForecastModel):
             "y_mean": self._y_mean,
             "y_std": self._y_std,
             "past_window_size": self._past_window_size,
+            "readout": self._model.readout,
         }, path)
         logger.info(f"Saved CNN model to {path}")
 
@@ -570,6 +583,8 @@ class CNNModel(ForecastModel):
                 use_revin=self.use_revin,
                 target_channel=self.target_channel,
                 past_window_size=self._past_window_size,
+                # Absent before v2.66.0, when the past was averaged.
+                readout=data.get("readout", "pooled"),
             )
             self._model.load_state_dict(data["state_dict"])
             self._model.eval()

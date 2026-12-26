@@ -897,9 +897,9 @@ class ExperimentCfg:
         # forward pass and dropped the future block. v2.37.7 fixes all
         # three with an auxiliary future-feature head that adds a
         # per-horizon adjustment from the future block to the base
-        # past-only forecast. Every neural backend in the registry now
-        # consumes user future covariates, so the warning is no longer
-        # needed and has been removed.
+        # past-only forecast, and removed the warning. CNN, LSTM, GRU,
+        # PatchTST, Crossformer, TFT and FITS still forecast from the past
+        # block alone and ignore user future covariates.
 
         # Normalise the comparison-exclusion dates. YAML auto-parses bare
         # ISO dates into datetime.date, so coerce everything back to

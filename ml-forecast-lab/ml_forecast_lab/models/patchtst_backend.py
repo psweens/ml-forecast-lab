@@ -37,15 +37,25 @@ except ImportError:
 
 
 class _PatchTSTNet(nn.Module):
-    """PatchTST: channel-independent patch transformer for time-series."""
+    """PatchTST: channel-independent patch transformer for time-series.
+
+    v2.66.0: the head reads every patch that lies wholly in the past block
+    (``readout='flatten'``, as published). ``'pooled'`` is a checkpoint saved
+    before that: the head was given the mean over the patches, which hid the
+    time of day from it (see ``base.last_past_step``), and the newest patch
+    straddled the two blocks, so half of it was the target's placeholder
+    zeros.
+    """
 
     def __init__(self, seq_len: int, n_channels: int, patch_len: int,
                  stride: int, d_model: int, n_heads: int,
                  n_encoder_layers: int, dropout: float, n_horizons: int = 1,
                  output_activation: str = 'linear', sigmoid_scale: float = 1.0,
                  use_revin: bool = True, target_channel: int = 0,
-                 past_window_size: Optional[int] = None):
+                 past_window_size: Optional[int] = None,
+                 readout: str = 'flatten'):
         super().__init__()
+        self.readout = readout
         self.use_revin = use_revin
         self.revin = _RevIN(n_channels, target_channel=target_channel, affine=True) if use_revin else None
         self.n_horizons = n_horizons
@@ -58,6 +68,19 @@ class _PatchTSTNet(nn.Module):
 
         # Number of patches
         self.n_patches = (seq_len - patch_len) // stride + 1
+
+        # Patches the encoder may read; the rest are masked (PF3, v2.37),
+        # because the target is zero in the future block. A patch starting
+        # at s covers [s, s + patch_len) and is past when all of it is.
+        # 'pooled' counted a patch whose centre was past.
+        past = seq_len if past_window_size is None else min(past_window_size, seq_len)
+        if readout == 'pooled':
+            self.n_past_patches = (
+                max(1, (past - patch_len // 2) // stride + 1)
+                if past < self.n_patches * stride else self.n_patches)
+        else:
+            self.n_past_patches = max(1, (past - patch_len) // stride + 1)
+        self.n_past_patches = min(self.n_past_patches, self.n_patches)
 
         # Patch embedding: linear projection from patch_len to d_model
         self.patch_embed = nn.Linear(patch_len, d_model)
@@ -79,8 +102,9 @@ class _PatchTSTNet(nn.Module):
         self.layer_norm = nn.LayerNorm(d_model)
         self.dropout = nn.Dropout(dropout)
 
-        # Output head: from (n_channels * d_model) to n_horizons
-        self.head = nn.Linear(n_channels * d_model, n_horizons)
+        # Output head over what each channel's readout gives it
+        n_read = 1 if readout == 'pooled' else self.n_past_patches
+        self.head = nn.Linear(n_channels * n_read * d_model, n_horizons)
         self.activation = _build_activation(output_activation, scale=sigmoid_scale)
 
     def forward(self, x):
@@ -109,44 +133,25 @@ class _PatchTSTNet(nn.Module):
 
         x = self.dropout(x)
 
-        # PF3 (v2.37): patches whose start position is at or after
-        # past_window_size are entirely in the zero-target future block.
-        # Mask them out of the transformer's self-attention so the
-        # encoder can't attend to them. Past-only training windows leave
-        # the mask as None — behaviour unchanged. The mean pool below is
-        # also restricted to unmasked patches.
+        # Keep the encoder from attending to the future patches. Past-only
+        # training windows have none and leave the mask as None.
         src_key_padding_mask = None
-        n_past_patches = self.n_patches
-        if (self.past_window_size is not None
-                and self.past_window_size < x.size(1) * self.stride):
-            # A patch starting at position s covers [s, s + patch_len).
-            # We consider a patch "past" if its center is still in the
-            # past, i.e. s + patch_len/2 <= past_window_size. Future
-            # patches are masked.
-            n_past_patches = max(
-                1, (self.past_window_size - self.patch_len // 2) // self.stride + 1,
+        if self.n_past_patches < self.n_patches:
+            src_key_padding_mask = torch.zeros(
+                x.size(0), self.n_patches, dtype=torch.bool, device=x.device,
             )
-            n_past_patches = min(n_past_patches, self.n_patches)
-            if n_past_patches < self.n_patches:
-                src_key_padding_mask = torch.zeros(
-                    x.size(0), self.n_patches, dtype=torch.bool, device=x.device,
-                )
-                src_key_padding_mask[:, n_past_patches:] = True
+            src_key_padding_mask[:, self.n_past_patches:] = True
 
         # Transformer encoder: (batch * n_channels, n_patches, d_model)
         x = self.transformer(x, src_key_padding_mask=src_key_padding_mask)
         x = self.layer_norm(x)
 
-        # Mean pool over patches — when PF3 is active, only over past
-        # patches so the pooled vector is not diluted by zero-output
-        # transformer states from masked positions.
-        if n_past_patches < self.n_patches:
-            x = x[:, :n_past_patches, :].mean(dim=1)
-        else:
+        x = x[:, :self.n_past_patches, :]
+        if self.readout == 'pooled':
             x = x.mean(dim=1)
 
-        # Reshape back: (batch, n_channels * d_model)
-        x = x.reshape(batch_size, self.n_channels * self.d_model)
+        # Reshape back: (batch, n_channels * n_read * d_model)
+        x = x.reshape(batch_size, -1)
 
         # Project to output: (batch, n_horizons)
         out = self.head(x)
@@ -551,6 +556,7 @@ class PatchTSTModel(ForecastModel):
             "y_mean": self._y_mean,
             "y_std": self._y_std,
             "past_window_size": self._past_window_size,
+            "readout": self._model.readout,
         }, path)
         logger.info(f"Saved PatchTST model to {path}")
 
@@ -584,6 +590,8 @@ class PatchTSTModel(ForecastModel):
                 use_revin=self.use_revin,
                 target_channel=self.target_channel,
                 past_window_size=self._past_window_size,
+                # Absent before v2.66.0, when the past was averaged.
+                readout=data.get("readout", "pooled"),
             )
             self._model.load_state_dict(state_dict)
             self._model.eval()

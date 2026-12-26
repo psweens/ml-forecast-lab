@@ -167,6 +167,21 @@ try:
                 )
             return r.abs()
 
+    def last_past_step(encoded: "torch.Tensor",
+                       n_past: Optional[int]) -> "torch.Tensor":
+        """What a sequence encoder has made of the window by its last past
+        step: ``encoded`` is (batch, steps, width), the result (batch, width).
+
+        v2.66.0: the CNN, LSTM, GRU, PatchTST and Crossformer heads were
+        given an average over the past block instead. At half-hourly
+        intervals that block is one whole day, over which the calendar
+        channels average to the same value whatever time the window ends,
+        so the head could hardly tell which hour its first step was and
+        forecast a nearly flat line.
+        """
+        n = encoded.size(1)
+        return encoded[:, (n if n_past is None else min(n_past, n)) - 1, :]
+
     class _RevIN(_nn.Module):
         """
         Reversible Instance Normalization (Kim et al. 2022,
@@ -385,6 +400,7 @@ except ImportError:
     _ScaledSigmoid = None  # type: ignore[assignment]
     _RevIN = None  # type: ignore[assignment]
     _ScaledPointLoss = None  # type: ignore[assignment]
+    last_past_step = None  # type: ignore[assignment]
     _past_only_score_mask = None  # type: ignore[assignment]
 
 

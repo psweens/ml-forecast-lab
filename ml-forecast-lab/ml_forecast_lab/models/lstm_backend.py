@@ -1,7 +1,7 @@
 """
 PyTorch LSTM forecasting model backend for ML Forecast Lab.
 
-Implements a multi-layer LSTM with temporal attention using PyTorch,
+Implements a multi-layer LSTM read at the last past step using PyTorch,
 AdamW optimisation, cosine-annealing learning-rate schedule, best-model
 checkpointing, and early stopping. Supports multi-horizon output
 via a shared encoder and multi-output head.
@@ -17,7 +17,8 @@ from typing import Any, Dict, Optional, Tuple
 import numpy as np
 
 from .base import (
-    ForecastModel, _build_activation, _resolve_sigmoid_scale, _RevIN, load_torch_checkpoint,
+    ForecastModel, _build_activation, _resolve_sigmoid_scale, _RevIN, last_past_step,
+    load_torch_checkpoint,
 )
 
 logger = logging.getLogger(__name__)
@@ -68,14 +69,22 @@ class _TemporalAttention(nn.Module):
 
 
 class _LSTMNet(nn.Module):
-    """PyTorch LSTM with LayerNorm, temporal attention, and MLP head."""
+    """PyTorch LSTM with LayerNorm and an MLP head.
+
+    v2.66.0: the head reads the encoder at the last past step
+    (``readout='last'``, see ``base.last_past_step``). ``'pooled'`` is the
+    attention-weighted average over the past block of a checkpoint saved
+    before that.
+    """
 
     def __init__(self, input_size: int, hidden_size: int, num_layers: int,
                  dropout: float, n_horizons: int = 1,
                  output_activation: str = 'linear', sigmoid_scale: float = 1.0,
                  use_revin: bool = True, target_channel: int = 0,
-                 past_window_size: Optional[int] = None):
+                 past_window_size: Optional[int] = None,
+                 readout: str = 'last'):
         super().__init__()
+        self.readout = readout
         self.n_horizons = n_horizons
         self.use_revin = use_revin
         # Reversible instance norm (Kim et al. 2022). Handles distribution
@@ -91,7 +100,8 @@ class _LSTMNet(nn.Module):
             batch_first=True,
             dropout=dropout if num_layers > 1 else 0.0,
         )
-        self.attention = _TemporalAttention(hidden_size)
+        if readout == 'pooled':
+            self.attention = _TemporalAttention(hidden_size)
         head_hidden = max(hidden_size, n_horizons)
         self.head = nn.Sequential(
             nn.Linear(hidden_size, head_hidden),
@@ -107,11 +117,14 @@ class _LSTMNet(nn.Module):
             x = self.revin.normalize(x, past_window_size=self.past_window_size)
         x = self.layer_norm(x)
         lstm_out, _ = self.lstm(x)  # (batch, seq_len, hidden_size)
-        # PF3: attention masks future positions so it can't read absolute
-        # time from the zero-target block.
-        context = self.attention(
-            lstm_out, past_window_size=self.past_window_size,
-        )  # (batch, hidden_size)
+        if self.readout == 'pooled':
+            # PF3: attention masks future positions so it can't read absolute
+            # time from the zero-target block.
+            context = self.attention(
+                lstm_out, past_window_size=self.past_window_size,
+            )  # (batch, hidden_size)
+        else:
+            context = last_past_step(lstm_out, self.past_window_size)
         out = self.head(context)  # (batch, n_horizons)
         if self.revin is not None:
             # Denormalise in z-space before the output activation so the
@@ -546,6 +559,7 @@ class LSTMModel(ForecastModel):
             "y_mean": self._y_mean,
             "y_std": self._y_std,
             "past_window_size": self._past_window_size,
+            "readout": self._model.readout,
         }, path)
         logger.info(f"Saved LSTM model to {path}")
 
@@ -579,6 +593,8 @@ class LSTMModel(ForecastModel):
                 use_revin=self.use_revin,
                 target_channel=self.target_channel,
                 past_window_size=self._past_window_size,
+                # Absent before v2.66.0, when the past was averaged.
+                readout=data.get("readout", "pooled"),
             )
             self._model.load_state_dict(state_dict)
             self._model.eval()

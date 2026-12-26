@@ -18,7 +18,8 @@ from typing import Any, Dict, Optional, Tuple
 import numpy as np
 
 from .base import (
-    ForecastModel, _build_activation, _resolve_sigmoid_scale, _RevIN, load_torch_checkpoint,
+    ForecastModel, _build_activation, _resolve_sigmoid_scale, _RevIN, last_past_step,
+    load_torch_checkpoint,
 )
 
 logger = logging.getLogger(__name__)
@@ -37,15 +38,22 @@ except ImportError:
 
 
 class _CrossformerNet(nn.Module):
-    """Crossformer: segment embedding + temporal attention + cross-variable attention."""
+    """Crossformer: segment embedding + temporal attention + cross-variable attention.
+
+    v2.66.0: the head reads each channel at the last past segment
+    (``readout='last'``, see ``base.last_past_step``). ``'pooled'`` is the
+    mean over the past segments of a checkpoint saved before that.
+    """
 
     def __init__(self, seq_len: int, n_channels: int, seg_len: int = 6,
                  d_model: int = 32, n_heads: int = 4, n_layers: int = 2,
                  dropout: float = 0.2, n_horizons: int = 1,
                  output_activation: str = 'linear', sigmoid_scale: float = 1.0,
                  use_revin: bool = True, target_channel: int = 0,
-                 past_window_size: Optional[int] = None):
+                 past_window_size: Optional[int] = None,
+                 readout: str = 'last'):
         super().__init__()
+        self.readout = readout
         self.use_revin = use_revin
         self.revin = _RevIN(n_channels, target_channel=target_channel, affine=True) if use_revin else None
         self.n_horizons = n_horizons
@@ -143,8 +151,10 @@ class _CrossformerNet(nn.Module):
                 src_mask[:, n_past_segs:] = True
         x = self.temporal_encoder(x, src_key_padding_mask=src_mask)
 
+        if self.readout == 'last':
+            x = last_past_step(x, n_past_segs)
         # Mean pool over segments — past-only when PF3 is active.
-        if n_past_segs < self.n_segs:
+        elif n_past_segs < self.n_segs:
             x = x[:, :n_past_segs, :].mean(dim=1)
         else:
             x = x.mean(dim=1)
@@ -563,6 +573,7 @@ class CrossformerModel(ForecastModel):
             "y_mean": self._y_mean,
             "y_std": self._y_std,
             "past_window_size": self._past_window_size,
+            "readout": self._model.readout,
         }, path)
         logger.info(f"Saved Crossformer model to {path}")
 
@@ -601,6 +612,8 @@ class CrossformerModel(ForecastModel):
                 use_revin=self.use_revin,
                 target_channel=self.target_channel,
                 past_window_size=self._past_window_size,
+                # Absent before v2.66.0, when the past was averaged.
+                readout=data.get("readout", "pooled"),
             )
             self._model.load_state_dict(state_dict)
             self._model.eval()
