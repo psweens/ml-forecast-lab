@@ -172,46 +172,13 @@ deviations and cannot be compared with those of earlier runs.
 - **`use_revin: false`** leaves the backends that offer it fitting the raw
   target, as N-BEATS did, except with `output_activation: zscore`. In W
   they can be expected to be flat.
-- **FITS** was 23% low in kW as well on the one simulated load it was run
-  on. Not investigated.
 - **The trees' threshold of 1 sd** may be too low on intermittent loads: the
   v2.64.0 note records −16% to −27% on hot water.
-- **CNN, LSTM and GRU are nearly flat in every unit.** See below.
 
-### Why CNN, LSTM and GRU are nearly flat
-
-On six of the households their day-ahead forecast swings by 21%, 12% and 12%
-of the real daily range and barely follows it (correlation 0.19, 0.07 and
-0.05). The loss has no part in it: these figures are with the new one.
-
-All three run an encoder over the window and hand the head one weighted
-average of it over the past block. The CNN's weights start equal and stay
-within 15% of that after training. The past block is 48 steps, one whole day
-at half-hourly intervals, and an average over a whole day is nearly the same
-whatever time the window ended, so the head can hardly tell which hour its
-first step is. Shorter intervals, where 48 steps are part of a day, were not
-measured.
-
-A prototype whose head reads the encoder at the last past step instead,
-means over the six households in W with the new loss:
-
-| Backend | CRPS | CRPS, last step | MAE | MAE, last step | Correlation | Correlation, last step |
-| --- | --- | --- | --- | --- | --- | --- |
-| CNN | 0.488 | 0.461 | 0.683 | 0.640 | 0.19 | 0.30 |
-| LSTM | 0.498 | 0.458 | 0.709 | 0.621 | 0.07 | 0.33 |
-| GRU | 0.499 | 0.454 | 0.717 | 0.621 | 0.05 | 0.34 |
-
-CRPS falls in all 18 pairs of household and backend, by 2% to 16%. For
-comparison, on the same households repeating the day before scores 0.465 and
-LightGBM 0.421: the three backends go from behind the first to about level
-with it or just ahead. On two draws each of simulated series the mean CRPS
-of the three goes from 0.412 to 0.288 for solar, from 0.514 to 0.481 for a
-household load and from 0.328 to 0.324 for hot water, lower in every pair.
-CNN and LSTM come out up to four points lower in level on hot water. A decoder
-that reads the encoder at every future step does as well (0.461, 0.461 and
-0.466) but only with a learning rate five times higher. Neither is in this
-release: the change alters the network, so cached models would have to
-retrain.
+Models that were flat or low in every unit (CNN, LSTM, GRU, PatchTST,
+Crossformer, FITS and SegRNN) had other causes, fixed in the same release:
+[flat and low neural forecasts](2026-12-flat-neural-forecasts.md). The
+figures in this note are without that change.
 
 ## Reproducing
 

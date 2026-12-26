@@ -3,8 +3,8 @@
 ## 2.66.0
 
 **After updating:** nothing retrains straight away. Neural models pick the
-change up at their next scheduled retrain. For a sensor in W, run a
-benchmark again after that, because neural models can rank differently.
+changes up at their next scheduled retrain. It is worth running a benchmark
+again, because neural models can rank differently.
 
 ### Fixed
 
@@ -16,8 +16,8 @@ benchmark again after that, because neural models can rank differently.
 - Loads that are off most of the time, such as hot water, were affected
   most: 46% to 91% too low in W, and 20% to 37% in kW.
 - A sensor now gets the same forecast in W, kW or kWh. In the same tests
-  the homes come out within 2% and hot water 4% to 13% low.
-- MAE for a sensor in W can rise by 5% to 9%. The old forecasts were nearer
+  the homes come out within 2% and hot water 4% to 16% low.
+- MAE for a sensor in W can rise by up to 9%. The old forecasts were nearer
   a typical half-hour, and missed the total.
 - [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-neural-loss-units.md)
 
@@ -31,6 +31,27 @@ benchmark again after that, because neural models can rank differently.
 - In tests on ten homes their forecasts in kWh, which ran about 4% high,
   are now within 1% on average.
 - [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-neural-loss-units.md)
+
+**CNN, LSTM, GRU, PatchTST and Crossformer follow the day.**
+
+- Their forecasts were nearly flat for most sensors, in every unit, because
+  these models could hardly tell what time of day a forecast started.
+- In tests on up to ten London homes and on solar they now rise and fall with
+  the day, with a lower error every time. For loads that are off most of the
+  time, such as hot water, the error is about 1% higher.
+- If one of them did badly in an earlier benchmark, it is worth including
+  again.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-flat-neural-forecasts.md)
+
+**FITS no longer forecasts a quarter to a third too low.**
+
+- This happened to every sensor whatever its unit. In tests on ten homes,
+  solar and hot water its forecasts are now within about 1% on average.
+- FITS and SegRNN also learn the daily pattern better, because their default
+  learning rate is higher.
+- A learning rate you set or tuned for either model is kept. Reset it on the
+  **Models** page, or tune the model again, to benefit.
+- [Technical details](https://github.com/psweens/ml-forecast-lab/blob/main/docs/investigations/2026-12-flat-neural-forecasts.md)
 
 ## 2.65.0
 
